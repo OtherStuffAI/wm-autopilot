@@ -40,6 +40,12 @@ export interface AdapterSessionContext {
   providerApprovalConfigured?: () => boolean;
   /** Claude native session identity and launch configuration (server-only). */
   nativeSdkHistory?: AgentMessage[];
+  /** Synchronous durable sink: failure must stop the turn before eviction. */
+  nativeSdkPersistence?: {
+    save(message: AgentMessage): void;
+    createdAt?(messageId: string): string | undefined;
+    currentTurn(turnId?: string): AgentMessage[];
+  };
   claudeSessionId?: string;
   claudeResume?: boolean;
   claudeCli?: string;
@@ -121,6 +127,7 @@ export interface AgentAdapter {
   deliversPromptsDirectly?(): boolean;
 
   /** Fetch conversation message history */
+  persistsMessages?(): boolean;
   fetchMessages(timeoutMs?: number): Promise<AgentMessage[]>;
 
   /** Return pending interactive permissions, when supported. */

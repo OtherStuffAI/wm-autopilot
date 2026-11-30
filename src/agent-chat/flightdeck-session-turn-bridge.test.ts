@@ -222,3 +222,54 @@ test('fresh-human cutoff cancels an accepted wake observer and rejects its late 
   await f.bridge.waitForIdle();
   expect(f.publish).toHaveBeenCalledTimes(1);
 });
+
+test("recovery defers missing manager sessions until restoration, then preserves review obligations once", async () => {
+  for (const evidence of ["archived", "stored", "missing"] as const) {
+    const f = fixture();
+    const record = f.bridge.accept({ session: f.session, prompt: "accepted work", promptType: "dispatch_inbox_wake", boundaryIdentity: evidence })!;
+    const manager = { getSession: () => undefined } as unknown as ProcessManager;
+    const bridge = new FlightDeckSessionTurnBridge({ manager, store: f.store, resolveDelivery: () => null,
+      recoveryEvidence: () => evidence, publish: f.publish as never });
+    bridge.recover();
+    await bridge.waitForIdle();
+    expect(f.store.get(record.turnId)?.state).toBe("accepted");
+    bridge.recover({ sessionsLoaded: true });
+    await bridge.waitForIdle();
+    const reviewed = f.store.get(record.turnId)!;
+    expect(reviewed.state).toBe("needs_review");
+    expect(reviewed.lastError).toContain(evidence);
+    expect(reviewed.prompt).toBe("accepted work");
+    expect(reviewed.publishedMessageId).toBeNull();
+    bridge.recover({ sessionsLoaded: true });
+    await bridge.waitForIdle();
+    expect(f.store.get(record.turnId)).toEqual(reviewed);
+    expect(f.store.listRecoverable()).toEqual([]);
+    expect(f.publish).not.toHaveBeenCalled();
+  }
+});
+
+test("restored live session still recovers and publishes exactly once across two recoveries", async () => {
+  const f = fixture();
+  const record = f.bridge.accept({ session: f.session, prompt: "internal callback envelope", promptType: "dispatch_inbox_wake", boundaryIdentity: "twice" })!;
+  f.bridge.recover({ sessionsLoaded: true });
+  await f.bridge.waitForIdle();
+  f.bridge.recover({ sessionsLoaded: true });
+  await f.bridge.waitForIdle();
+  expect(f.publish).toHaveBeenCalledTimes(1);
+  expect(f.store.get(record.turnId)?.state).toBe("completed");
+});
+
+test("a delayed observer or stale known final cannot overwrite a recovery review decision", async () => {
+  const f = fixture();
+  f.setMessages([{ role: "user", content: "internal callback envelope", createdAt: "2026-07-25T00:00:00.000Z" }]);
+  const record = f.bridge.accept({ session: f.session, prompt: "internal callback envelope", promptType: "dispatch_inbox_wake", boundaryIdentity: "review-race" })!;
+  f.bridge.observe(record);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const review = f.store.save({ ...record, state: "needs_review", lastError: "archived; unresolved accepted work" });
+  expect(await f.bridge.publishKnownFinal(record, "late final", "2026-07-25T00:00:01.000Z")).toBeNull();
+  await f.bridge.waitForIdle();
+  expect(f.store.get(record.turnId)).toEqual(review);
+  expect(f.publish).not.toHaveBeenCalled();
+  f.bridge.recover({ sessionsLoaded: true }); await f.bridge.waitForIdle();
+  expect(f.store.listRecoverable()).toEqual([]);
+});

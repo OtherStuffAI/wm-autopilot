@@ -1,4 +1,3 @@
-import { messageStore } from "../storage/message-store";
 import type { SessionSnapshot } from "./process-manager";
 import type { SessionMetadata } from "../sessions/session-metadata";
 import type { AdapterSessionContext } from "./agent-adapter";
@@ -20,13 +19,7 @@ export function buildClaudeAdapterContext(session: ClaudeLaunchSession, oauthTok
   if (billingMode === "credits" && (!env.ANTHROPIC_BASE_URL || (!env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY))) {
     throw new Error("Claude SDK credits authentication must be reissued before resuming");
   }
-  const historySessionId = session.metadata.resumedFromWingmanSessionId ?? session.id;
-  const nativeSdkHistory = messageStore.listSessionMessages(historySessionId).map((message) => ({
-    role: message.role, content: message.content, createdAt: message.createdAt,
-    messageId: message.messageId ?? undefined,
-  }));
   return {
-    nativeSdkHistory,
     executionProfile: session.metadata.executionProfile,
     env,
     claudeCli: session.command[cliIndex],

@@ -561,7 +561,8 @@ describe('sendPromptAndAwaitFinalResponse', () => {
       await appendPromise;
       expect(reply.content).toBe('The implementation is ready for review.');
       expect(reply.content).not.toContain('callback');
-      expect(fetchCount).toBeGreaterThan(2);
+      // Native polls no longer re-read the discarded terminal scrape.
+      expect(fetchCount).toBe(1);
     } finally {
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousCodexHome;
@@ -602,4 +603,17 @@ describe('sendPromptAndAwaitFinalResponse', () => {
       await rm(codexHome, { recursive: true, force: true });
     }
   });
+});
+
+test("assistant waiter recognizes new identity when a current-turn snapshot shrinks", async () => {
+  let sent = false;
+  const session = { id: "rotation", agent: "codex", status: "running", agentRuntimeStatus: "stable" } as SessionSnapshot;
+  const adapter = { waitForReady: async () => {}, sendMessage: async () => { sent = true; },
+    fetchMessages: async () => sent
+      ? [{ role: "assistant", content: "new final", createdAt: "2026-11-30T00:00:00Z", messageId: "new" }]
+      : Array.from({ length: 200 }, (_, index) => ({ role: "assistant", content: "old", createdAt: String(index), messageId: `old-${index}` })) } as unknown as AgentAdapter;
+  const reply = await sendPromptAndAwaitAssistantReply(buildManager(session, adapter), session.id, "same prompt", {
+    timeoutMs: 100, pollIntervalMs: 10, stablePolls: 1,
+  });
+  expect(reply.content).toBe("new final");
 });

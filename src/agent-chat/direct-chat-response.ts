@@ -70,6 +70,9 @@ export async function sendPromptAndAwaitFinalResponse(
   const initialAuthoritativeMessages = usesNativeTranscript && initialNativeSessionId
     ? await resolveAuthoritativeSessionMessages(initialSession, initialMessages, { requireNative: true }).catch(() => [])
     : initialMessages;
+  const initialAuthoritativeCount = initialAuthoritativeMessages.length;
+  const initialUserIdentities = new Set(initialMessages.filter(message => message.role === "user")
+    .map(message => message.messageId ?? `${message.role}:${message.createdAt}`));
   const sentAtMs = Date.now();
   // Strict inbox: from this prompt on, the session's tool calls act for exactly this turn's notification (activation,
   // after prompt readiness; never at enqueue). Only a proven rejection retracts it.
@@ -125,7 +128,8 @@ export async function sendPromptAndAwaitFinalResponse(
     // has already recorded a final answer. Keep the two observations independent
     // so a transient status failure cannot discard an authoritative native final.
     const [messages, runtimeStatus] = await Promise.all([
-      currentAdapter.fetchMessages().catch(() => []),
+      agentapiCodex && session?.metadata?.nativeAgentSession?.agent === "codex"
+        ? Promise.resolve([]) : currentAdapter.fetchMessages().catch(() => []),
       currentAdapter.fetchStatus().catch(() => null),
     ]);
     const nativeCodexReady = session?.metadata?.nativeAgentSession?.agent === 'codex'
@@ -143,10 +147,11 @@ export async function sendPromptAndAwaitFinalResponse(
       ? session.metadata.nativeAgentSession.sessionId
       : null;
     const promptBoundaryFloor = !usesNativeTranscript || (initialNativeSessionId && currentNativeSessionId === initialNativeSessionId)
-      ? initialAuthoritativeMessages.length
+      ? sdkTurn ? 0 : initialAuthoritativeCount
       : 0;
     const promptIndex = authoritativeMessages.findLastIndex((message, index) =>
-      index >= promptBoundaryFloor && message.role === 'user' && matchesCodexPrompt(message.content, prompt));
+      index >= promptBoundaryFloor && message.role === 'user' && matchesCodexPrompt(message.content, prompt)
+      && (!sdkTurn || !initialUserIdentities.has(message.messageId ?? `${message.role}:${message.createdAt}`)));
     if (promptIndex < 0) {
       if (runtimeStatus && runtimeStatus !== 'stable') observedActiveRuntime = true;
       if (!observedActiveRuntime && Date.now() >= promptBoundaryDeadline) {

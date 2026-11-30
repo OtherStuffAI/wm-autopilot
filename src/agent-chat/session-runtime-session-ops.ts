@@ -1,4 +1,4 @@
-import { findNativeTurnFinal } from "../agents/native-sdk-contract";
+import { findNativeTurnFinal, isNativeSdkTransport } from "../agents/native-sdk-contract";
 import { recordInboxTurn, retractRejectedInboxTurn, type InboxTurn } from './agent-inbox-origins';
 import type { AgentType } from '../config';
 import { isDirectChatFinalReady } from './direct-chat-final-readiness';
@@ -126,7 +126,7 @@ export async function sendPromptAndAwaitAssistantReply(
     throw error;
   }
   await waitOptions?.onAccepted?.();
-  return await awaitAssistantReply(manager, sessionId, initialMessages.length, waitOptions);
+  return await awaitAssistantReply(manager, sessionId, new Set(initialMessages.map(messageIdentity)), waitOptions);
 }
 
 export async function awaitAcceptedFinalResponse(
@@ -166,14 +166,15 @@ export async function awaitAcceptedFinalResponse(
     let runtimeStatus: Awaited<ReturnType<NonNullable<typeof adapter>['fetchStatus']>> | null = null;
     if (adapter) {
       [liveMessages, runtimeStatus] = await Promise.all([
-        adapter.fetchMessages().catch(() => []),
+        session.metadata?.nativeAgentSession?.agent === "codex" && !adapter.deliversPromptsDirectly?.()
+          ? Promise.resolve([]) : adapter.fetchMessages().catch(() => []),
         adapter.fetchStatus().catch(() => null),
       ]);
     }
     const nativeCodexReady = session.agent === 'codex'
       && session.metadata?.nativeAgentSession?.agent === 'codex'
       && Boolean(session.metadata.nativeAgentSession.sessionId);
-    const authoritativeMessages = nativeCodexReady
+    const authoritativeMessages = nativeCodexReady && !isNativeSdkTransport(session.metadata?.agentTransport)
       ? await resolveAuthoritativeSessionMessages(session, liveMessages, {
           requireNative: true,
           minimumRefreshIntervalMs: transcriptRefreshIntervalMs,
@@ -321,7 +322,7 @@ export function logSession(manager: ProcessManager, sessionId: string, entry: st
 async function awaitAssistantReply(
   manager: ProcessManager,
   sessionId: string,
-  initialMessageCount: number,
+  initialMessageIds: Set<string>,
   options?: AssistantReplyWaitOptions,
 ): Promise<AssistantReplyResult> {
   const pollIntervalMs = Math.max(10, options?.pollIntervalMs ?? ASSISTANT_REPLY_POLL_INTERVAL_MS);
@@ -354,7 +355,7 @@ async function awaitAssistantReply(
     }
 
     const assistantMessages = messages
-      .slice(initialMessageCount)
+      .filter((message) => !initialMessageIds.has(messageIdentity(message)))
       .filter((message) => (message.role === 'assistant' || message.role === 'agent') && message.content.trim().length > 0);
     const newAssistantMessage = assistantMessages[assistantMessages.length - 1];
 
@@ -406,4 +407,8 @@ async function awaitAssistantReply(
   }
 
   throw new Error(`Timed out waiting for an assistant reply from session ${sessionId}.`);
+}
+
+function messageIdentity(message: { role: string; createdAt: string; messageId?: string }): string {
+  return message.messageId ?? `${message.role}:${message.createdAt}`;
 }

@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { databaseFile } from '../storage/message-store';
 
-export type FlightDeckSessionTurnState = 'accepted' | 'reply_ready' | 'completed' | 'suppressed' | 'failed';
+export type FlightDeckSessionTurnState = 'accepted' | 'reply_ready' | 'completed' | 'suppressed' | 'failed' | 'needs_review';
 
 export interface FlightDeckSessionTurnRecord {
   turnId: string;
@@ -72,7 +72,7 @@ export class FlightDeckSessionTurnStore {
   }
 
   listRecoverable(): FlightDeckSessionTurnRecord[] {
-    const rows = this.db.query("SELECT * FROM flightdeck_session_turn_publications WHERE state NOT IN ('completed','suppressed') AND prompt_type != 'direct_chat' ORDER BY session_id, created_at").all();
+    const rows = this.db.query("SELECT * FROM flightdeck_session_turn_publications WHERE state NOT IN ('completed','suppressed','needs_review') AND prompt_type != 'direct_chat' ORDER BY session_id, created_at").all();
     return (rows as Record<string, unknown>[]).map((row) => this.map(row));
   }
 

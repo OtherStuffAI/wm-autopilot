@@ -422,3 +422,78 @@ test("retains a burst through terminal and later turns, deduplicating mirrors wi
     await rm(codexHome, { recursive: true, force: true });
   }
 });
+
+describe("bounded Codex retention", () => {
+  test("bounds many files, oversized/growing files, clear during read, truncation and replacement", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codex-retention-"));
+    const row = (text: string) => JSON.stringify({ type: "event_msg", timestamp: "2026-11-30T00:00:00.000Z",
+      payload: { type: "agent_message", phase: "final_answer", message: text } });
+    clearCodexSessionMessageCaches();
+    try {
+      for (let i = 0; i < 40; i++) {
+        const path = join(root, `${i}.jsonl`);
+        await writeFile(path, row(`${i}:` + "x".repeat(250_000)));
+        expect((await readCodexSessionMessagesFromFile(path)).at(-1)?.content.startsWith(`${i}:`)).toBe(true);
+      }
+      let metrics = getCodexSessionMessageCacheMetrics();
+      expect(metrics.entries).toBeLessThanOrEqual(32);
+      expect(metrics.estimatedBytes).toBeLessThanOrEqual(metrics.maxBytes);
+      expect(metrics.evictions).toBeGreaterThan(0);
+      const path = join(root, "huge.jsonl");
+      const content = "large:" + "x".repeat(9 * 1024 * 1024);
+      await writeFile(path, row(content));
+      const before = metrics.parses;
+      const reads = await Promise.all(Array.from({ length: 5 }, () => readCodexSessionMessagesFromFile(path)));
+      expect(reads.every((messages) => messages.at(-1)?.content === content)).toBe(true);
+      metrics = getCodexSessionMessageCacheMetrics();
+      expect(metrics.parses - before).toBe(1);
+      expect(metrics.oversized).toBeGreaterThan(0);
+      expect(metrics.estimatedBytes).toBeLessThanOrEqual(metrics.maxBytes);
+      await appendFile(path, `\n${row("latest")}`);
+      expect((await readCodexSessionMessagesFromFile(path, { minimumRefreshIntervalMs: 0 })).at(-1)?.content.endsWith("latest")).toBe(true);
+      const pending = readCodexSessionMessagesFromFile(path, { minimumRefreshIntervalMs: 0 });
+      await Bun.sleep(1);
+      clearCodexSessionMessageCaches();
+      await pending;
+      expect(getCodexSessionMessageCacheMetrics().entries).toBe(0);
+      await writeFile(path, row("short"));
+      expect((await readCodexSessionMessagesFromFile(path)).at(-1)?.content).toBe("short");
+      const replacement = join(root, "replacement.jsonl");
+      await writeFile(replacement, row("other"));
+      const { rename } = await import("node:fs/promises");
+      await rename(replacement, path);
+      expect((await readCodexSessionMessagesFromFile(path)).at(-1)?.content).toBe("other");
+      expect(getCodexSessionMessageCacheMetrics().activeParses).toBe(0);
+      expect(getCodexSessionMessageCacheMetrics().queuedParses).toBe(0);
+    } finally {
+      clearCodexSessionMessageCaches();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("clearing distinct transcript reads before stat completes never repopulates or exceeds parse admission", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-inflight-"));
+  clearCodexSessionMessageCaches();
+  try {
+    const paths = await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+      const path = join(root, `${i}.jsonl`);
+      await writeFile(path, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: `${i}:` + "x".repeat(100_000) } }));
+      return path;
+    }));
+    const pending = Promise.all(paths.map(path => readCodexSessionMessagesFromFile(path)));
+    // Invalidate immediately, including work still awaiting file stat/admission.
+    clearCodexSessionMessageCaches();
+    expect((await pending).every(messages => messages.length === 1)).toBe(true);
+    const metrics = getCodexSessionMessageCacheMetrics();
+    expect(metrics.entries).toBe(0);
+    expect(metrics.maxConcurrentParses).toBeLessThanOrEqual(2);
+    expect(metrics.inFlight).toBe(0);
+    expect(metrics.queuedParses).toBe(0);
+    expect(metrics.activeParses).toBe(0);
+    await readCodexSessionMessagesFromFile(paths[0]!);
+    expect(getCodexSessionMessageCacheMetrics().entries).toBe(1);
+  } finally {
+    clearCodexSessionMessageCaches(); await rm(root, { recursive: true, force: true });
+  }
+});

@@ -12,7 +12,6 @@ import { NativeSdkActivity } from "./native-sdk-contract";
 
 import {
   Codex,
-  type CodexOptions,
   type ThreadOptions,
   type Thread,
   type ThreadEvent,
@@ -26,7 +25,7 @@ import type {
 } from "./agent-adapter";
 import type { AgentRuntimeStatus } from "../types/agent-status";
 import type { AgentMessage, AgentReadyOptions } from "./agent-client";
-import { buildCodexRuntimeEnv } from "./codex-runtime-env";
+import { buildCodexSdkOptions } from "./codex-sdk-options";
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -56,7 +55,7 @@ export class CodexAdapter implements AgentAdapter {
   private model: string | undefined;
   private state: AdapterState = "initializing";
   private readonly messages: CollectedMessage[] = [];
-  private readonly activity = new NativeSdkActivity((message) => this.emitStream({ type: "message", message }));
+  private readonly activity: NativeSdkActivity;
   /**
    * The assistant message for the turn currently streaming. It is not yet in
    * `messages` (that only happens once the turn completes), but it must be part
@@ -74,36 +73,11 @@ export class CodexAdapter implements AgentAdapter {
   private streamListeners = new Set<(event: AdapterStreamEvent) => void>();
 
   constructor(private readonly context: AdapterSessionContext) {
+    this.activity = new NativeSdkActivity((message) => this.emitStream({ type: "message", message }), context.nativeSdkPersistence);
     this.workingDirectory = context.workingDirectory ?? process.cwd();
     this.model = context.model || undefined;
 
-    // Build SDK options from session env
-    const env = buildCodexRuntimeEnv(process.env, context.env);
-    const apiKey = env.CODEX_API_KEY || env.OPENAI_API_KEY || "";
-    const baseUrl = env.OPENAI_BASE_URL || undefined;
-
-    // Use the same codex binary the agentapi path resolves on PATH (e.g. a
-    // pinned ~/.bun/bin/codex), not the older binary bundled inside
-    // @openai/codex-sdk — the bundled one can lag behind the models configured
-    // in ~/.codex/config.toml and fail every turn with "requires a newer
-    // version of Codex".
-    const codexCli = context.codexCli || env.CODEX_CLI || process.env.CODEX_CLI || "codex";
-    const codexPathOverride = Bun.which(codexCli) ?? codexCli;
-
-    const codexOptions: CodexOptions = {
-      apiKey: apiKey || undefined,
-      baseUrl,
-      codexPathOverride,
-      env,
-    };
-    // `--config` overrides (Wingman MCP server, billing auth, etc.) that the
-    // agentapi path would pass as `-c` flags. Without these the native SDK
-    // session would lose MCP tools and credits billing auth.
-    if (context.codexConfig) {
-      codexOptions.config = context.codexConfig as CodexOptions["config"];
-    }
-
-    this.codex = new Codex(codexOptions);
+    this.codex = new Codex(buildCodexSdkOptions(context));
 
     this.initialise();
   }
@@ -155,8 +129,10 @@ export class CodexAdapter implements AgentAdapter {
 
   /** Retries once on the harness default when Codex rejects the selected model. */
   private async runWithModelFallback(content: string, requireCompletion: boolean): Promise<string> {
+    const turnId = crypto.randomUUID();
+    this.activity.beginTurn(turnId);
     try {
-      return await this.runMessage(content, requireCompletion, true);
+      return await this.runMessage(content, requireCompletion, true, turnId);
     } catch (error) {
       if (!this.model || !isModelUnavailableError(error) || this.state === "disposed") {
         this.recordTurnFailure(error);
@@ -170,7 +146,7 @@ export class CodexAdapter implements AgentAdapter {
       this.threadId = this.context.codexThreadId ?? null;
       this.initialise();
       try {
-        return await this.runMessage(content, requireCompletion, false);
+        return await this.runMessage(content, requireCompletion, false, turnId);
       } catch (fallbackError) {
         this.recordTurnFailure(fallbackError);
         throw fallbackError;
@@ -183,7 +159,7 @@ export class CodexAdapter implements AgentAdapter {
     this.activity.upsert(`turn-error:${crypto.randomUUID()}`, "agent-error", extractCodexErrorMessage(message));
   }
 
-  private async runMessage(content: string, requireCompletion: boolean, recordUserMessage: boolean): Promise<string> {
+  private async runMessage(content: string, requireCompletion: boolean, recordUserMessage: boolean, turnId: string): Promise<string> {
     if (this.state === "disposed") {
       throw new Error("CodexAdapter has been disposed");
     }
@@ -191,11 +167,11 @@ export class CodexAdapter implements AgentAdapter {
     // Record the user message and surface it to the live view immediately.
     if (recordUserMessage) {
       const userCreatedAt = new Date().toISOString();
-      this.messages.push({ role: "user", content, createdAt: userCreatedAt });
-      this.emitStream({
-        type: "message",
-        message: { role: "user", content, createdAt: userCreatedAt },
-      });
+      if (this.context.nativeSdkPersistence) this.activity.upsert(`${turnId}:user`, "user", content);
+      else {
+        this.messages.push({ role: "user", content, createdAt: userCreatedAt });
+        this.emitStream({ type: "message", message: { role: "user", content, createdAt: userCreatedAt } });
+      }
     }
 
     // Ensure thread is ready
@@ -209,7 +185,6 @@ export class CodexAdapter implements AgentAdapter {
     this.setState("busy");
     const abortController = this.turnLifecycle.begin();
 
-    const turnId = crypto.randomUUID();
     let assistantCreatedAt: string | null = null;
     try {
       const { finalText, usage } = await runCodexTurn(this.thread, content, {
@@ -224,6 +199,11 @@ export class CodexAdapter implements AgentAdapter {
         },
         onAssistant: (text) => {
           assistantCreatedAt ??= new Date().toISOString();
+          if (this.context.nativeSdkPersistence) {
+            // Same identity and first timestamp for streaming and terminal roles.
+            this.activity.upsert(`${turnId}:final`, "agent-streaming", text);
+            return;
+          }
           const message = { role: "assistant" as const, content: text, createdAt: assistantCreatedAt };
           this.pendingAssistant = message;
           this.emitStream({ type: "message", message });
@@ -244,7 +224,9 @@ export class CodexAdapter implements AgentAdapter {
 
       // Record the assistant response for fetchMessages() history. Use the same
       // createdAt as the streamed events so the UI dedupes to a single bubble.
-      if (finalText) {
+      if (finalText && this.context.nativeSdkPersistence) {
+        this.activity.upsert(`${turnId}:final`, "assistant", finalText);
+      } else if (finalText) {
         this.messages.push({
           role: "assistant",
           content: finalText,
@@ -276,8 +258,10 @@ export class CodexAdapter implements AgentAdapter {
     return true;
   }
 
+  persistsMessages(): boolean { return Boolean(this.context.nativeSdkPersistence); }
+
   async fetchMessages(): Promise<AgentMessage[]> {
-    const history = [...this.messages, ...this.activity.snapshot()];
+    const history = [...this.messages, ...this.activity.currentTurn()];
     // Include the currently-streaming assistant turn so snapshot consumers
     // (refresh polling, page reload) never drop the in-flight bubble.
     if (this.pendingAssistant && this.pendingAssistant.content) {
@@ -330,6 +314,9 @@ export class CodexAdapter implements AgentAdapter {
     this.eventListeners = [];
     this.streamListeners.clear();
     this.thread = null;
+    this.messages.length = 0;
+    this.activity.clear();
+    this.pendingAssistant = null;
   }
 
   // -----------------------------------------------------------------------

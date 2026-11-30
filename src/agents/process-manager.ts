@@ -1,3 +1,4 @@
+import { buildNativeSdkPersistence } from "./native-sdk-persistence";
 import { assertInterviewLaunch, assertInterviewMetadataUpdate } from "./scoped-interview/launch.ts";
 import { tinfoilRunnerEnvironment } from "../model-providers/runner-config";
 import { sessionApprovalEnabled, sessionApprovalConfigured, notifySessionApprovalChanges } from "./session-approval-policy";
@@ -1047,6 +1048,7 @@ export class ProcessManager {
         codexAcpCli: agent === "codex"
           ? instanceSettingsService.get("agents.codex_acp_cli") || undefined
           : undefined,
+        ...buildNativeSdkPersistence(session),
         ...buildClaudeAdapterContext(session, instanceSettingsService.get("agents.claude_oauth_token")),
         codexConfig: session.agent === "codex" ? session.codexConfig : undefined,
         opencodeSdkSessionId: session.metadata.nativeAgentSession?.agent === "opencode"
@@ -1218,6 +1220,7 @@ export class ProcessManager {
       codexCli: input.agent === "codex"
         ? resolveWrappedAgentCli(definition.command({ port: input.port, agent: input.agent, config: this.config }))
         : undefined,
+      ...buildNativeSdkPersistence(session),
       ...buildClaudeAdapterContext(session, instanceSettingsService.get("agents.claude_oauth_token")),
       codexAcpCli: input.agent === "codex"
         ? instanceSettingsService.get("agents.codex_acp_cli") || undefined

@@ -411,3 +411,42 @@ describe("syncLiveSessionMessages", () => {
     }
   });
 });
+
+test("durable SDK sync reads full history once and never replaces it with a partial turn", async () => {
+  const history = [
+    { role: "user", content: "old prompt", createdAt: "2026-11-29T00:00:00Z" },
+    { role: "assistant", content: "old final", createdAt: "2026-11-29T00:00:01Z" },
+    { role: "user", content: "new prompt", createdAt: "2026-11-30T00:00:00Z" },
+  ];
+  let reads = 0;
+  const store = { hasMessages: () => true, changeToken: () => "stable",
+    listSessionMessages: () => { reads++; return history; },
+    replaceMessages: () => { throw new Error("partial snapshot must not replace history"); } };
+  const adapter = { persistsMessages: () => true, fetchMessages: () => { throw new Error("SDK snapshot unnecessary"); } };
+  const result = await syncLiveSessionMessages({ sessionId: "sdk", force: true, agentHost: "127.0.0.1",
+    manager: { getSession: () => ({ status: "running", agent: "codex", metadata: { agentTransport: "codex-sdk" } }),
+      getAdapter: () => adapter } as never, messageStore: store as never });
+  expect(result).toEqual(history);
+  expect(reads).toBe(1);
+});
+
+test("unchanged poll uses a single history read and revision guards concurrent writes", async () => {
+  let reads = 0;
+  let revision = "1";
+  let stored = [{ role: "user", content: "prompt", createdAt: "2026-11-30T00:00:00Z" }];
+  let mutate = false;
+  const adapter = { deliversPromptsDirectly: () => true, fetchMessages: async () => {
+    if (mutate) { revision = "2"; stored = [...stored, { role: "user", content: "new concurrent prompt", createdAt: "2026-11-30T00:00:01Z" }]; }
+    return [stored[0]!];
+  } };
+  const input = { sessionId: "poll", force: true, agentHost: "127.0.0.1",
+    manager: { getSession: () => ({ status: "running", agent: "other", metadata: {} }), getAdapter: () => adapter } as never,
+    messageStore: { hasMessages: () => true, changeToken: () => revision,
+      listSessionMessages: () => { reads++; return stored; },
+      replaceMessages: () => { throw new Error("must preserve newer write"); } } as never };
+  await syncLiveSessionMessages(input);
+  expect(reads).toBe(1);
+  reads = 0; mutate = true;
+  expect((await syncLiveSessionMessages(input)).at(-1)?.content).toBe("new concurrent prompt");
+  expect(reads).toBe(2);
+});

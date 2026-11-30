@@ -1,3 +1,4 @@
+import { sessionTurnRecoveryEvidence, type SessionTurnRecoveryEvidence } from "./session-turn-recovery-evidence";
 import { createHash } from 'node:crypto';
 import type { ProcessManager, SessionSnapshot } from '../agents/process-manager';
 import { AgentActivityPublisher } from './agent-activity-publisher';
@@ -50,6 +51,7 @@ function finalIdentity(content: string, createdAt: string): string {
 export class FlightDeckSessionTurnBridge {
   private readonly running = new Map<string, Promise<void>>();
   constructor(private readonly deps: { manager: ProcessManager; resolveDelivery: FlightDeckBindingResolver;
+    recoveryEvidence?: (sessionId: string) => SessionTurnRecoveryEvidence;
     store?: FlightDeckSessionTurnStore; publish?: typeof createFlightDeckPgChannelMessage;
     resolveTriggerMessageId?: FlightDeckTriggerResolver;
     createActivity?: (context: ConstructorParameters<typeof AgentActivityPublisher>[0]) => AgentActivityPublisher;
@@ -65,6 +67,10 @@ export class FlightDeckSessionTurnBridge {
   private isRetired(record: FlightDeckSessionTurnRecord): boolean {
     const latest = this.store.get(record.turnId);
     return latest?.state === 'suppressed' && Boolean(latest.lastError?.startsWith('Superseded by fresh human trigger'));
+  }
+
+  private requiresReview(record: FlightDeckSessionTurnRecord): boolean {
+    return this.store.get(record.turnId)?.state === "needs_review";
   }
 
   accept(input: { session: SessionSnapshot; prompt: string; promptType: string; boundaryIdentity: string;
@@ -85,11 +91,11 @@ export class FlightDeckSessionTurnBridge {
   }
 
   observe(record: FlightDeckSessionTurnRecord): void {
-    if (record.state === 'completed' || this.isRetired(record)) return;
+    if (record.state === 'completed' || record.state === 'needs_review' || this.isRetired(record)) return;
     const prior = this.running.get(record.sessionId) ?? Promise.resolve();
     const work = prior.catch(() => undefined).then(async () => {
       const latest = this.store.get(record.turnId) ?? record;
-      if (latest.state !== 'completed' && latest.state !== 'suppressed') await this.process(latest);
+      if (latest.state !== 'completed' && latest.state !== 'suppressed' && latest.state !== 'needs_review') await this.process(latest);
     }).finally(() => {
       if (this.running.get(record.sessionId) === work) this.running.delete(record.sessionId);
     });
@@ -99,18 +105,33 @@ export class FlightDeckSessionTurnBridge {
   }
 
   async publishKnownFinal(record: FlightDeckSessionTurnRecord, content: string, createdAt: string): Promise<string | null> {
-    if (record.state === 'completed' || record.state === 'suppressed' || this.isRetired(record)) return record.publishedMessageId;
+    if (record.state === 'completed' || record.state === 'suppressed' || this.requiresReview(record) || this.isRetired(record)) return record.publishedMessageId;
     const ready = this.store.save({ ...record, replyBody: content, finalMessageIdentity: finalIdentity(content, createdAt),
       replyCreatedAt: createdAt, state: 'reply_ready', lastError: null, updatedAt: new Date().toISOString() });
     return await this.publish(ready);
   }
 
-  recover(): void { for (const record of this.store.listRecoverable()) this.observe(record); }
+  recover(options: { sessionsLoaded?: boolean } = {}): void {
+    for (const record of this.store.listRecoverable()) {
+      if (this.deps.manager.getSession(record.sessionId)) { this.observe(record); continue; }
+      // No classification during startup before manager restoration has finished.
+      if (!options.sessionsLoaded) continue;
+      const evidence = (this.deps.recoveryEvidence ?? sessionTurnRecoveryEvidence)(record.sessionId);
+      this.store.save({ ...record, state: "needs_review",
+        lastError: `Recovery requires review: ${evidence} session absent after manager restoration; accepted work is unresolved; no replay or completion claim`,
+        updatedAt: new Date().toISOString() });
+    }
+  }
   async waitForIdle(): Promise<void> { await Promise.all([...this.running.values()]); }
 
   private async process(record: FlightDeckSessionTurnRecord): Promise<void> {
     const session = this.deps.manager.getSession(record.sessionId);
-    if (!session) throw new Error(`Flight Deck turn ${record.turnId} cannot recover because session ${record.sessionId} is missing.`);
+    if (!session) {
+      // It may have disappeared after recovery selected it. Preserve the obligation.
+      this.store.save({ ...record, state: "needs_review", lastError: "Session disappeared during publication observation; accepted work requires review; no replay",
+        updatedAt: new Date().toISOString() });
+      return;
+    }
     const binding = resolveFlightDeckSessionBinding(session, this.deps.resolveDelivery(session));
     if (!binding) return;
     const triggerMessageId = record.triggerMessageId ?? record.sourceMessageIds.at(-1)
@@ -136,13 +157,13 @@ export class FlightDeckSessionTurnBridge {
     try {
       const reply = await awaitAcceptedFinalResponse(this.deps.manager, session.id, record.prompt, record.sourceMessageIds,
         { acceptedAt: record.createdAt,
-          onPoll: () => { if (this.isRetired(record)) throw new Error('Turn superseded by fresh human trigger'); return this.publishActivity(record, 'commentary', () => activity.publishLatestCommentary(this.deps.manager)); } });
+          onPoll: () => { if (this.isRetired(record) || this.requiresReview(record)) throw new Error('Turn retired or requires recovery review'); return this.publishActivity(record, 'commentary', () => activity.publishLatestCommentary(this.deps.manager)); } });
       await this.publishActivity(record, 'commentary', () => activity.publishLatestCommentary(this.deps.manager));
       await this.publishKnownFinal(record, reply.content, reply.createdAt);
       await this.publishActivity(record, 'completed', () => activity.publish('completed'));
     } catch (error) {
       const latest = this.store.get(record.turnId) ?? record;
-      if (latest.state === 'suppressed') return;
+      if (latest.state === 'suppressed' || latest.state === 'needs_review') return;
       this.store.save({ ...latest, state: 'failed', lastError: error instanceof Error ? error.message : String(error), updatedAt: new Date().toISOString() });
       await this.publishActivity(record, 'commentary', () => activity.publishLatestCommentary(this.deps.manager));
       await this.publishActivity(record, 'failed', () => activity.publish('failed'));
@@ -151,7 +172,7 @@ export class FlightDeckSessionTurnBridge {
   }
 
   private async publishActivity(record: FlightDeckSessionTurnRecord, phase: string, publish: () => Promise<void>): Promise<void> {
-    if (this.isRetired(record)) return;
+    if (this.isRetired(record) || this.requiresReview(record)) return;
     try {
       await publish();
     } catch (error) {
@@ -163,7 +184,7 @@ export class FlightDeckSessionTurnBridge {
   }
 
   private async publish(record: FlightDeckSessionTurnRecord): Promise<string | null> {
-    if (record.state === 'completed' || record.state === 'suppressed' || this.isRetired(record)) return record.publishedMessageId;
+    if (record.state === 'completed' || record.state === 'suppressed' || this.requiresReview(record) || this.isRetired(record)) return record.publishedMessageId;
     const session = this.deps.manager.getSession(record.sessionId);
     if (!session) throw new Error(`Flight Deck turn ${record.turnId} has no session ${record.sessionId}.`);
     const binding = resolveFlightDeckSessionBinding(session, this.deps.resolveDelivery(session));

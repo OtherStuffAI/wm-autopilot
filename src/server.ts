@@ -2692,7 +2692,7 @@ const agentProfileMetadataCache = new AgentProfileMetadataCache({
   log: console,
 });
 await agentProfileMetadataCache.start();
-flightDeckSessionTurnBridge.recover();
+flightDeckSessionTurnBridge.recover({ sessionsLoaded: true });
 new AgentActivityRecovery((request) => workspaceSubscriptionManager.resolveAgentActivityIdentity(request),
   undefined, undefined, console, createActivityProfileRecovery({ store: directChatTurnStore,
     resolveTransport: (record) => workspaceSubscriptionManager.resolveDirectChatTurnTransport({

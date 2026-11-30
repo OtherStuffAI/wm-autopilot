@@ -141,3 +141,22 @@ describe("MessageStore stable transcript identity", () => {
     }
   });
 });
+
+test("message revision detects same-size updates and commits from another connection", async () => {
+  const root = await mkdtemp(join(tmpdir(), "message-revision-"));
+  try {
+    const path = join(root, "history.db");
+    const first = new MessageStore(path);
+    const second = new MessageStore(path);
+    first.recordSession({ id: "revision", agent: "codex", startedAt: new Date().toISOString() });
+    const message = { role: "user", content: "one", createdAt: "2026-11-30T00:00:00Z", messageId: "user", turnId: "turn" };
+    first.upsertMessages("revision", [message]);
+    const before = first.changeToken();
+    first.upsertMessages("revision", [{ ...message, content: "two" }]);
+    expect(first.changeToken()).not.toBe(before);
+    const local = first.changeToken();
+    second.upsertMessages("revision", [{ ...message, content: "six" }]);
+    expect(first.changeToken()).not.toBe(local);
+    expect(first.listCurrentTurnMessages("revision")[0]?.content).toBe("six");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

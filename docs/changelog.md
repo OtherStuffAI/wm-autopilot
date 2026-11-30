@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-11-30 (build 67)
+
+- Bound retained Codex transcript snapshots to 16 MiB / 32 entries with idle expiry, oversized-entry bypass and in-flight invalidation protection. Full transcript results and final replies remain available.
+- Persist native SDK message/tool updates before live-card eviction (1 MiB / 128 cards per adapter), poll only the current durable turn, and preserve full session history during live sync. Use message identities rather than prior snapshot length to recognize replies across turns.
+- Defer missing-session publication recovery until manager restoration finishes, then preserve unresolved accepted work as `needs_review` with archived/stored/missing evidence and no replay or completion claim. Reviewed records are excluded from automatic recovery.
+- Log aggregate retention budgets, parse queue depths and process memory without payloads. Server source requires an operator-authorized restart; this change does not activate or clean up live state.
+
 ## 2026-11-27
 
 - Stream Antigravity/ACP thinking and intermediate progress through activity webhooks. Growing thinking messages publish bounded, content-versioned snapshots without repeating unchanged polls, including after monitor recovery; tool coalescing and Codex activity remain unchanged.

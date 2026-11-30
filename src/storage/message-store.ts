@@ -271,6 +271,69 @@ export class MessageStore {
     tx();
   }
 
+  /** Conservative revision across this connection and commits from other connections. */
+  changeToken(): string {
+    const external = this.db.query("PRAGMA data_version").get() as { data_version: number };
+    const local = this.db.query("SELECT total_changes() AS changes").get() as { changes: number };
+    return `${external.data_version}:${local.changes}`;
+  }
+
+  /** Copy a resumed timeline in SQLite without hydrating payload arrays. Idempotent. */
+  copySessionMessages(sourceId: string, targetId: string): void {
+    if (sourceId === targetId) return;
+    this.db.query(`INSERT INTO messages (id, session_id, role, content, created_at, message_id, turn_id, message_order)
+      SELECT lower(hex(randomblob(16))), ?2, role, content, created_at,
+        COALESCE(message_id, 'history:' || id), turn_id, message_order FROM messages WHERE session_id=?1
+      ORDER BY COALESCE(message_order, 9223372036854775807), julianday(created_at), rowid
+      ON CONFLICT(session_id, message_id) WHERE message_id IS NOT NULL DO NOTHING`).run(sourceId, targetId);
+  }
+
+  /** Persist partial SDK snapshots without deleting older durable messages. */
+  upsertMessages(sessionId: string, messages: ReplaceMessageInput[]): void {
+    const tx = this.db.transaction(() => {
+      for (const message of messages) {
+        if (!message.messageId) throw new Error("Partial history requires stable message identity");
+        this.insertMessage.run(randomUUID(), sessionId, message.role, message.content, message.createdAt,
+          message.messageId, message.turnId ?? null, message.order ?? null);
+      }
+      const lastOutput = resolveLastSessionOutputAt(messages);
+      if (lastOutput) this.updateLastOutputAt.run(lastOutput, sessionId);
+    });
+    tx();
+  }
+
+  messageCreatedAt(sessionId: string, messageId: string): string | undefined {
+    const row = this.db.query("SELECT created_at FROM messages WHERE session_id=?1 AND message_id=?2")
+      .get(sessionId, messageId) as { created_at: string } | null;
+    return row?.created_at;
+  }
+
+  /** Current SDK turn only; full history remains available through existing history reads. */
+  listCurrentTurnMessages(sessionId: string, turnId?: string): ReplaceMessageInput[] {
+    if (turnId) {
+      return this.db.query(`SELECT role, content, created_at AS createdAt, message_id AS messageId, turn_id AS turnId
+        FROM messages WHERE session_id=?1 AND turn_id=?2 ORDER BY julianday(created_at), rowid`)
+        .all(sessionId, turnId) as ReplaceMessageInput[];
+    }
+    const boundary = this.db.query(`SELECT turn_id, created_at, rowid FROM messages WHERE session_id=?1 AND role='user'
+      ORDER BY julianday(created_at) DESC, rowid DESC LIMIT 1`).get(sessionId) as {
+        turn_id: string | null; created_at: string; rowid: number;
+      } | null;
+    if (!boundary) return [];
+    if (boundary.turn_id) {
+      return this.db.query(`SELECT role, content, created_at AS createdAt, message_id AS messageId, turn_id AS turnId
+        FROM messages WHERE session_id=?1 AND turn_id=?2 ORDER BY julianday(created_at), rowid`)
+        .all(sessionId, boundary.turn_id) as ReplaceMessageInput[];
+    }
+    // Legacy rows have no turn ID. Select by chronology, not insertion order:
+    // resumed history may be copied after newer target activity already exists.
+    return this.db.query(`SELECT role, content, created_at AS createdAt, message_id AS messageId
+      FROM messages WHERE session_id=?1 AND (julianday(created_at)>julianday(?2)
+        OR (julianday(created_at)=julianday(?2) AND rowid>=?3))
+      ORDER BY julianday(created_at), rowid`).all(sessionId,
+        boundary.created_at, boundary.rowid) as ReplaceMessageInput[];
+  }
+
   listSessionMessages(sessionId: string): StoredMessage[] {
     const rows = this.listMessages.all(sessionId) as Array<StoredMessage & {
       orderValue: number | null;
@@ -552,6 +615,7 @@ export class MessageStore {
     ensureMessageColumn("message_id", "TEXT");
     ensureMessageColumn("turn_id", "TEXT");
     ensureMessageColumn("message_order", "INTEGER");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_messages_turn ON messages(session_id, turn_id, created_at)");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_stable_identity ON messages(session_id, message_id) WHERE message_id IS NOT NULL");
 
     this.db.exec(`

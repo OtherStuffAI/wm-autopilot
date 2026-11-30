@@ -45,9 +45,10 @@ export class ClaudeAdapter implements AgentAdapter {
   private readonly listeners = new Set<(event: AdapterStreamEvent) => void>();
   private readonly unsubscribeApproval: () => void;
   private readonly permissions: ClaudeSdkPermissions;
-  private readonly activity = new NativeSdkActivity((message) => this.emit({ type: "message", message }));
+  private readonly activity: NativeSdkActivity;
 
   constructor(private readonly context: AdapterSessionContext, private readonly start: typeof startup = startup) {
+    this.activity = new NativeSdkActivity((message) => this.emit({ type: "message", message }), context.nativeSdkPersistence);
     this.interview = context.executionProfile === "scoped-interview" ? new InterviewTools() : null;
     this.permissions = new ClaudeSdkPermissions(context.id, (permission) => this.emit({ type: "permission", permission }),
       (text) => sanitizeClaudeSdkError(new Error(text), context.env).message,
@@ -145,6 +146,7 @@ export class ClaudeAdapter implements AgentAdapter {
     const controller = this.abortController!;
     this.completedOutput = {};
     const turnId = randomUUID();
+    this.activity.beginTurn(turnId);
     const redact = (text: string) => sanitizeClaudeSdkError(new Error(text), this.context.env).message;
     const normalizer = new ClaudeEventNormalizer(this.activity, turnId, redact);
     let journalId: string | null = null;
@@ -221,6 +223,8 @@ export class ClaudeAdapter implements AgentAdapter {
     return this.permissions.respond(id, response);
   }
   getRunningModel(): string | null { return this.runningModel; }
+  persistsMessages(): boolean { return Boolean(this.context.nativeSdkPersistence); }
+
   async fetchMessages(): Promise<AgentMessage[]> { return this.activity.snapshot(); }
 
   subscribeToEvents(listener: (event: AdapterStreamEvent) => void): () => void {
@@ -246,6 +250,7 @@ export class ClaudeAdapter implements AgentAdapter {
     this.warm = null;
     this.listeners.clear();
     await this.activeTurn?.catch(() => {});
+    this.activity.clear();
   }
 
   private reconcilePermissionMode(): void {

@@ -135,3 +135,23 @@ describe('Direct Chat prompt receipt', () => {
     expect(accepted).toBe(1);
   });
 });
+
+test("repeated SDK prompts use new stable receipt even when current-turn history shrinks", async () => {
+  const prompt = "repeat this";
+  let turn = 0;
+  const session = { id: "repeat", agent: "codex", status: "running", metadata: { agentTransport: "codex-sdk" } } as SessionSnapshot;
+  const adapter = { deliversPromptsDirectly: () => true,
+    getPromptReadiness: async () => ({ state: "ready", reason: "ready", retryAfterMs: 1, observedAt: Date.now() }),
+    sendMessage: async () => { turn++; }, fetchStatus: async () => "stable",
+    fetchMessages: async () => [
+      { role: "user", content: prompt, createdAt: `2026-11-30T00:00:0${turn}Z`, messageId: `user-${turn}` },
+      ...(turn === 0 ? Array.from({ length: 150 }, (_, i) => ({ role: "agent-tools", content: "old output", createdAt: "2026-11-29T00:00:00Z", messageId: `tool-${i}` })) : []),
+      { role: "assistant", content: `final ${turn}`, createdAt: `2026-11-30T00:00:0${turn}Z`, messageId: `final-${turn}` },
+    ],
+  } as unknown as AgentAdapter;
+  const manager = { getSession: () => session, getAdapter: () => adapter } as unknown as ProcessManager;
+  for (let expected = 1; expected <= 2; expected++) {
+    const reply = await sendPromptAndAwaitFinalResponse(manager, session.id, prompt, { timeoutMs: 100, pollIntervalMs: 5 });
+    expect(reply.content).toBe(`final ${expected}`);
+  }
+});

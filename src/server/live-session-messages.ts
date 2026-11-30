@@ -80,9 +80,20 @@ export async function syncLiveSessionMessages(input: SyncLiveSessionMessagesInpu
   }
 
   try {
-    const hadMessages = messageStore.hasMessages(sessionId);
+    const tokenAtStart = messageStore.changeToken?.();
     const storedAtStart = messageStore.listSessionMessages(sessionId);
+    const hadMessages = storedAtStart.length > 0;
+    // Reuse one full snapshot while the store is unchanged. Global revision is
+    // deliberately conservative, including writes from other DB connections.
+    const readCurrentStored = () => tokenAtStart !== undefined && messageStore.changeToken() === tokenAtStart
+      ? storedAtStart : messageStore.listSessionMessages(sessionId);
     const adapter = manager.getAdapter(sessionId);
+    // SDK updates are committed before emitting events. Their current-turn
+    // snapshots are partial and must never replace the durable timeline.
+    if (adapter?.persistsMessages?.()) {
+      reportTiming();
+      return storedAtStart;
+    }
     // Attached native transcripts are authoritative for PTY Codex and Claude.
     // Do not wait for a terminal scrape that would immediately be discarded.
     const isAgentapiCodex = session.agent === "codex" && !adapter?.deliversPromptsDirectly?.();
@@ -108,7 +119,7 @@ export async function syncLiveSessionMessages(input: SyncLiveSessionMessagesInpu
     const liveMessages = await readUpstreamMessages();
     // A prompt/SSE persistence write can advance the durable timeline while an
     // upstream snapshot is in flight. Never replace it with that older snapshot.
-    const currentStored = messageStore.listSessionMessages(sessionId);
+    const currentStored = readCurrentStored();
     if (!sameMessages(currentStored, storedAtStart)) {
       reportTiming();
       return currentStored;
@@ -156,7 +167,7 @@ export async function syncLiveSessionMessages(input: SyncLiveSessionMessagesInpu
       reportTiming();
       return result;
     }
-    const storedMessages = messageStore.listSessionMessages(sessionId);
+    const storedMessages = readCurrentStored();
     if (!sameMessages(storedMessages, storedAtStart)) {
       reportTiming();
       return storedMessages;
@@ -165,13 +176,15 @@ export async function syncLiveSessionMessages(input: SyncLiveSessionMessagesInpu
       const persistenceStartedAt = Date.now();
       messageStore.replaceMessages(sessionId, messages);
       persistenceMs = Date.now() - persistenceStartedAt;
+      const result = messageStore.listSessionMessages(sessionId);
+      reportTiming();
+      return result;
     }
+    reportTiming();
+    return storedMessages;
   } catch (error) {
     reportTiming();
     throw error;
   }
 
-  const result = messageStore.listSessionMessages(sessionId);
-  reportTiming();
-  return result;
 }

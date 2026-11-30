@@ -253,8 +253,12 @@ test("retries once on the default model when Codex rejects the selected model", 
     },
   }));
   const fallbacks: string[] = [];
+  const durable = new Map<string, import("./agent-client").AgentMessage>();
   const adapter = new CodexAdapter({
     id: "fallback-session", port: 3700, agent: "codex", host: "127.0.0.1", workingDirectory: "/tmp", env: {},
+    nativeSdkPersistence: { save: message => { durable.set(message.messageId!, { ...message }); },
+      createdAt: id => durable.get(id)?.createdAt,
+      currentTurn: turnId => [...durable.values()].filter(message => !turnId || message.turnId === turnId) },
     model: "gpt-bogus-9", onModelFallback: (model) => { fallbacks.push(model); },
   });
   await adapter.waitForReady({ timeoutMs: 1000, pollIntervalMs: 10 });
@@ -263,6 +267,7 @@ test("retries once on the default model when Codex rejects the selected model", 
   failing.emit({ type: "turn.failed", error: { message: "The 'gpt-bogus-9' model is not supported when using Codex with a ChatGPT account." } });
   failing.end();
   await flush();
+  recovering.emit({ type: "item.completed", item: { type: "command_execution", id: "tool", command: "fixture", status: "completed", aggregated_output: "retry tool output" } });
   recovering.emit({ type: "item.completed", item: { id: "final", type: "agent_message", text: "Recovered" } });
   recovering.emit({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
   recovering.end();
@@ -270,7 +275,12 @@ test("retries once on the default model when Codex rejects the selected model", 
   expect(threadOptions[0]?.model).toBe("gpt-bogus-9");
   expect(threadOptions[1]?.model).toBeUndefined();
   expect(fallbacks).toEqual(["gpt-bogus-9"]);
-  expect((await adapter.fetchMessages()).filter((message) => message.role === "user")).toHaveLength(1);
+  const snapshot = await adapter.fetchMessages();
+  expect(snapshot.filter(message => message.role === "user")).toHaveLength(1);
+  expect(snapshot.find(message => message.role === "agent-tools")?.content).toContain("retry tool output");
+  expect(snapshot.at(-1)?.content).toBe("Recovered");
+  expect(new Set(snapshot.map(message => message.turnId)).size).toBe(1);
+  expect(durable.size).toBe(3);
 });
 
 test("disposal aborts and awaits native stream settlement before confirming a stopped writer",async()=>{
@@ -281,4 +291,32 @@ test("disposal aborts and awaits native stream settlement before confirming a st
  const turn=adapter.sendCompletedMessage('work');const outcome=turn.catch(error=>error);await flush();let stopped=false;
  const disposal=adapter.dispose().then(()=>{stopped=true});await flush();expect(aborted).toBe(true);expect(stopped).toBe(false);
  stream.end();await disposal;await outcome;expect(stopped).toBe(true);await expect(adapter.sendCompletedMessage('late')).rejects.toThrow('not ready');
+});
+
+test("durable SDK user, streaming and final share stable identity with no duplicate events", async () => {
+  const stream = createControlledStream();
+  const thread = { id: "stable-id", runStreamed: async () => ({ events: stream.events }) };
+  mock.module("@openai/codex-sdk", () => ({ Codex: class { startThread() { return thread; } } }));
+  const saved = new Map<string, import("./agent-client").AgentMessage>();
+  const events: import("./agent-client").AgentMessage[] = [];
+  const adapter = new CodexAdapter({ id: "stable", port: 0, agent: "codex", host: "127.0.0.1", workingDirectory: "/tmp",
+    nativeSdkPersistence: { save: (message) => { saved.set(message.messageId!, { ...message }); },
+      createdAt: (id) => saved.get(id)?.createdAt, currentTurn: () => [...saved.values()] } });
+  adapter.subscribeToEvents(event => { if (event.type === "message") events.push(event.message); });
+  const turn = adapter.sendMessage("same prompt");
+  await flush();
+  stream.emit({ type: "item.updated", item: { id: "answer", type: "agent_message", text: "partial" } });
+  await flush();
+  const partial = (await adapter.fetchMessages()).find(message => message.role === "agent-streaming")!;
+  expect(partial).toBeDefined();
+  stream.emit({ type: "item.completed", item: { id: "answer", type: "agent_message", text: "complete" } });
+  stream.emit({ type: "turn.completed", usage: {} }); stream.end(); await turn;
+  const final = (await adapter.fetchMessages()).find(message => message.role === "assistant")!;
+  expect(final.messageId).toBe(partial.messageId);
+  expect(final.createdAt).toBe(partial.createdAt);
+  expect(final.content).toBe("complete");
+  expect(events.filter(message => message.role === "user")).toHaveLength(1);
+  expect(new Set(events.filter(message => message.role !== "user").map(message => message.messageId)).size).toBe(1);
+  expect(saved.size).toBe(2);
+  await adapter.dispose();
 });
