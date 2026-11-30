@@ -1,3 +1,4 @@
+import { invalidAppDataSigningUrl, appDataSigningTarget, type AppDataBinding } from "./app-data-binding";
 import { sessionIdentityBinding } from "./session-identity-binding";
 import { executeSessionProvider } from "../model-providers/provider-session";
 import { learningGrantTagRefusal, splitLearningGrantTags } from "./learning-grant-tag";
@@ -119,6 +120,7 @@ export interface BlossomConstraint {
 }
 
 export interface SessionCapabilityPolicy {
+  appDataBindings?: AppDataBinding[];
   mode?: AgentSigningMode;
   operations: BrokerOperation[];
   nip98?: Nip98Constraint;
@@ -226,6 +228,7 @@ interface CapabilityRecord {
 }
 
 export interface CapabilityBrokerDependencies {
+  authorizeAppDataBinding?: (binding: AppDataBinding, profileId: string | null) => boolean;
   isAdminNpub?: (npub: string) => boolean;
   liveNip98Targets?: (input: { botNpub: string; policy: SessionCapabilityPolicy; url: URL }) => NonNullable<Nip98Constraint["targets"]>;
   /** The learning delegation the operator mapped to a bot on a Tower origin (signed `learning_grant_id` tags only). */
@@ -812,6 +815,9 @@ export class CapabilityBroker {
     const method = typeof body.method === "string" ? normalizeMethod(body.method) : "";
     const bodyHash = typeof body.bodyHash === "string" ? normalizeHex(body.bodyHash) : undefined;
     const extraTags = parseNip98ExtraTags(body.tags);
+    if (invalidAppDataSigningUrl(targetUrl)) {
+      return this.deniedNip98(authorized.capability, "App Data URL has an ambiguous path", { url: targetUrl, method }, 400);
+    }
     let parsed: URL;
     try {
       parsed = new URL(targetUrl);
@@ -827,6 +833,15 @@ export class CapabilityBroker {
     if (!permitsSessionQueueSigning(parsed.pathname, method, authorized.capability.sessionId, bodyHash)) {
       return this.deniedNip98(authorized.capability,
         "Queue capability permits only exact-session list and acknowledgement", { parsed, method });
+    }
+    const appDataBindings = authorized.capability.policy.appDataBindings ?? [];
+    for (const binding of appDataBindings) {
+      if (binding.origin !== parsed.origin || !appDataSigningTarget(binding).pathPrefixes.some(prefix => pathMatchesPrefix(parsed.pathname, prefix))) continue;
+      const live = this.deps.getSession(authorized.capability.sessionId);
+      if (live?.metadata?.flightdeckWorkspaceId !== binding.workspaceId
+        || !this.deps.authorizeAppDataBinding?.(binding, authorized.capability.profileId ?? null)) {
+        return this.deniedNip98(authorized.capability, "App Data binding is no longer authorized", { parsed, method });
+      }
     }
     const storedConstraint = authorized.capability.policy.nip98;
     const liveTargets = this.deps.liveNip98Targets?.({

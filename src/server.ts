@@ -1,3 +1,4 @@
+import { createAppDataBindingAuthorizer } from "./signing/app-data-binding";
 import { sessionRecord } from "./sessions/session-record";
 import { createModelProviderService } from "./model-providers/provider-service";
 import { configureRemoteStorageSignerGuard, createRemoteStorageSignerGuard } from "./wapps/remote-storage-runtime";
@@ -869,6 +870,7 @@ const towerGitCredentialBroker = new TowerGitCredentialBroker({
 });
 const walletRuntime = createWalletRuntime(wingmanDataDir);
 const capabilityBroker = new CapabilityBroker({
+  authorizeAppDataBinding: createAppDataBindingAuthorizer(signingPolicyRegistry),
   isAdminNpub: isConfiguredAdminNpub,
   learningGrantFor: (botNpub, towerOrigin) => learningGrantMappingStore().forBot(botNpub, towerOrigin)?.grantId ?? null,
   liveNip98Targets: createLiveAdminSigningTargets({

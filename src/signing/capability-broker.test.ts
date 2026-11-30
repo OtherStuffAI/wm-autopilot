@@ -1213,3 +1213,66 @@ test.each(["agentProfileId", "agentChatAgentId"])("provider broker accepts issue
     expect(store.get(owner, "local", secret.id).policy.allowExport).toBe(false);
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+describe("App Data broker wire boundary", () => {
+  const workspaceId = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9";
+  const appNpub = nip19.npubEncode("12".repeat(32));
+  const prefix = `/api/v5/workspaces/${workspaceId}/apps/${appNpub}`;
+
+  async function boundToken() {
+    sessions.get("session-a")!.metadata = undefined;
+    const { appDataSigningTarget } = await import("./app-data-binding");
+    const baseline = buildDefaultAgentCapabilityPolicy({ towerUrl: "https://tower.example", autopilotUrl: "https://autopilot.example", workspaceId });
+    baseline.nip98!.targets!.push(appDataSigningTarget({ workspaceId, appNpub, origin: "https://tower.example" }));
+    return issue("session-a", ownerA, baseline).token;
+  }
+
+  test("signs exact URL, method, payload and stable bot including DELETE", async () => {
+    const token = await boundToken();
+    const bodyHash = createHash("sha256").update('{"expected_version":1}').digest("hex");
+    for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+      const url = `https://tower.example${prefix}/records?limit=10`;
+      const response = await call("/api/mcp/capabilities/nip98", token, { sessionId: "session-a", url, method, ...(method === "GET" ? {} : { bodyHash }) });
+      const result = await response.json();
+      expect({ status: response.status, error: result.error }).toEqual({ status: 200, error: undefined });
+      const event = JSON.parse(Buffer.from(result.token.slice(6), "base64").toString());
+      expect(verifyEvent(event)).toBe(true);
+      expect(event.pubkey).toBe(botPubkeyA);
+      expect(event.tags).toContainEqual(["u", url]);
+      expect(event.tags).toContainEqual(["method", method]);
+      if (method !== "GET") {
+        expect(event.tags).toContainEqual(["payload", bodyHash]);
+        const verifyBody = (body: string) => verifyNip98Request({ request: new Request(url, {
+          method, headers: { authorization: result.token }, body,
+        }), requestUrl: new URL(url), configuredBaseUrl: "https://tower.example", now: Math.floor(now / 1000), replayCache: new Nip98ReplayCache() });
+        expect((await verifyBody('{"expected_version":1}'))?.signerNpub).toBe(records.get(ownerA)!.botNpub);
+        expect(await verifyBody('{"expected_version":2}')).toBeNull();
+      }
+    }
+  });
+
+  test("denies foreign namespaces, origins, sibling and ambiguous paths", async () => {
+    const token = await boundToken();
+    for (const url of [
+      `https://foreign.example${prefix}/records`,
+      `https://tower.example${prefix.replace(workspaceId, crypto.randomUUID())}/records`,
+      `https://tower.example${prefix.replace(appNpub, nip19.npubEncode("34".repeat(32)))}/records`,
+      `https://tower.example${prefix}suffix/records`,
+      `https://tower.example${prefix}/../${appNpub}/records`,
+      `https://tower.example${prefix}/%2e%2e/${appNpub}/records`,
+      `https://tower.example${prefix}/records%2f..%2fother`,
+      `https://tower.example${prefix}//records`,
+    ]) {
+      const response = await call("/api/mcp/capabilities/nip98", token, { sessionId: "session-a", url, method: "GET" });
+      expect(response.status).toBeGreaterThanOrEqual(400);
+    }
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      expect((await call("/api/mcp/capabilities/nip98", token, { sessionId: "session-a", url: `https://tower.example${prefix}/records`, method })).status).toBe(400);
+    }
+  });
+
+  test("missing binding grants no v5 namespace", async () => {
+    const token = issue("session-a", ownerA, buildDefaultAgentCapabilityPolicy({ towerUrl: "https://tower.example", autopilotUrl: "https://autopilot.example", workspaceId })).token;
+    expect((await call("/api/mcp/capabilities/nip98", token, { sessionId: "session-a", url: `https://tower.example${prefix}/records`, method: "GET" })).status).toBe(403);
+  });
+});

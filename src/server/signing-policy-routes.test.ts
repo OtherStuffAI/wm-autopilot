@@ -222,3 +222,21 @@ describe("signing policy admin routes", () => {
     expect((await f.call("/api/admin/signing-policies/tower-forgejo-login", "DELETE", adminAuth)).status).toBe(400);
   });
 });
+
+test("App Data approval can only be installed and changed through administrator policy routes", async () => {
+  const { nip19 } = await import("nostr-tools");
+  const f = fixture();
+  const workspaceId = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9";
+  const draft = { id: "data-app", name: "Data app", description: "Explicit data namespace approval", enabled: true,
+    operations: ["nip98.sign"], eventKinds: [27_235], nostrKindRules: [], nip98Targets: [],
+    appDataBindings: [{ workspaceId, appNpub: nip19.npubEncode("12".repeat(32)), origin: "https://tower.example" }],
+    assignments: { profileIds: ["profile-a"], workspaceIds: [workspaceId] } };
+  const base = "/api/admin/signing-policies";
+  expect((await f.call(base, "POST", memberAuth, draft)).status).toBe(403);
+  expect(f.registry.get(draft.id)).toBeNull();
+  expect((await f.call(base, "POST", adminAuth, draft)).status).toBe(201);
+  expect(f.registry.get(draft.id)?.appDataBindings).toEqual(draft.appDataBindings);
+  expect((await f.call(`${base}/${draft.id}`, "PUT", memberAuth, { ...draft, appDataBindings: [] })).status).toBe(403);
+  expect((await f.call(`${base}/${draft.id}`, "DELETE", memberAuth)).status).toBe(403);
+  expect(f.registry.get(draft.id)?.appDataBindings).toEqual(draft.appDataBindings);
+});

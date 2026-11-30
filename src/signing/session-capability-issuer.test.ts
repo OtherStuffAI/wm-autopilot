@@ -1,3 +1,5 @@
+import { createAppDataBindingAuthorizer } from "./app-data-binding";
+import { nip19, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,18 +18,20 @@ afterEach(() => {
 });
 
 describe("SessionCapabilityIssuer", () => {
-  test("uses the currently selected signing mode for new capability issuance", () => {
+  test("uses the currently selected signing mode for new capability issuance", async () => {
     const root = mkdtempSync(join(tmpdir(), "wingman-session-capability-issuer-"));
     roots.push(root);
     let mode: AgentSigningMode = "standard-agent";
     let walletGrant: WalletConstraint | undefined;
     let saved: PersistedCapabilityRecord[] = [];
     const ownerNpub = "npub1owner";
+    const secret = generateSecretKey();
+    const botPubkeyHex = getPublicKey(secret);
     const botRecord = {
       id: "fixture-bot-record", displayName: "Fixture", encryptedToUser: "fixture", encryptedEscrow: "fixture", escrowUuid: "fixture", isActive: 1 as const, createdAt: "2026-01-01", updatedAt: "2026-01-01",
       userNpub: ownerNpub,
-      botNpub: "npub1bot",
-      botPubkeyHex: "ab".repeat(32),
+      botNpub: nip19.npubEncode(botPubkeyHex),
+      botPubkeyHex,
     };
     const sessions = new Map<string, SessionSnapshot>([
       ["session-a", { id: "session-a", agent: "codex", port: 3700, name: "A", status: "running", startedAt: new Date().toISOString(), npub: ownerNpub, command: [], workingDirectory: "/tmp", logs: [] }],
@@ -44,21 +48,23 @@ describe("SessionCapabilityIssuer", () => {
         return next;
       },
     };
+    const registry = new SigningPolicyRegistry(new FileSigningPolicyStore(join(root, "policies.json")), {
+      forgejoCompletionUrl: "https://tower.example/api/v4/git/oidc/authorize/complete",
+    });
     const broker = new CapabilityBroker({
+      authorizeAppDataBinding: createAppDataBindingAuthorizer(registry),
       stateStore: { load: () => [], save: records => { saved = structuredClone(records); } },
       botKeyStore: {
         getActiveKeyForUser: () => botRecord,
         getActiveKeyForBotNpub: (botNpub) => botNpub === botRecord.botNpub ? botRecord : null,
       },
-      keyVault: { withKey: async () => { throw new Error("not used by issuance"); } },
+      keyVault: { withKey: async (_record, operation) => operation(secret) },
       getSession: (sessionId) => sessions.get(sessionId),
     });
     const issuer = new SessionCapabilityIssuer({
       broker,
       getWalletPolicy: npub => { expect(npub).toBe(botRecord.botNpub); return walletGrant; },
-      registry: new SigningPolicyRegistry(new FileSigningPolicyStore(join(root, "policies.json")), {
-        forgejoCompletionUrl: "https://tower.example/api/v4/git/oidc/authorize/complete",
-      }),
+      registry,
       getManager: () => manager,
       sharedAgentDispatch: false,
       adminNpub: null,
@@ -103,6 +109,55 @@ describe("SessionCapabilityIssuer", () => {
     expect(narrow.policy.nip98).toBeUndefined();
     expect(narrow.policy.wallet).toBeUndefined();
     expect(narrow.policy.nostr).toBeUndefined();
+
+    // Issuance consumes operator-owned policies, never caller-supplied data-app metadata.
+    mode = "standard-agent";
+    const workspaceId = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9";
+    const binding = { workspaceId, appNpub: nip19.npubEncode("12".repeat(32)), origin: "https://tower.example" };
+    const dataSession = { ...sessions.get("session-a")!, id: "data-session", metadata: { flightdeckWorkspaceId: workspaceId,
+      appDataBindings: [binding] } } as unknown as SessionSnapshot;
+    sessions.set(dataSession.id, dataSession);
+    issuer.issue({ sessionId: dataSession.id, ownerNpub });
+    expect(saved.find(record => record.sessionId === dataSession.id)!.policy.nip98!.targets!
+      .some(target => target.pathPrefixes.some(path => path.startsWith("/api/v5")))).toBe(false);
+    registry.create({ id: "app-data", name: "Approved data app", description: "Explicit data namespace", enabled: true,
+      operations: ["nip98.sign"], eventKinds: [27_235], nostrKindRules: [], nip98Targets: [], appDataBindings: [binding],
+      assignments: { profileIds: ["builder"], workspaceIds: [workspaceId] } }, ownerNpub);
+    const dataCapability = issuer.reissue(dataSession.id);
+    const issuedData = saved.find(record => record.sessionId === dataSession.id && !record.revokedAt)
+      ?? saved.filter(record => record.sessionId === dataSession.id).at(-1)!;
+    expect(issuedData.policy.nip98!.targets).toContainEqual({ origin: binding.origin,
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+      pathPrefixes: [`/api/v5/workspaces/${workspaceId}/apps/${binding.appNpub}`],
+      requireBodyHashMethods: ["POST", "PUT", "PATCH", "DELETE"] });
+
+    const dataUrl = `https://tower.example/api/v5/workspaces/${workspaceId}/apps/${binding.appNpub}/records`;
+    const sign = async (url: string) => {
+      const endpoint = new URL("http://localhost/api/mcp/capabilities/nip98");
+      return (await broker.handle(new Request(endpoint, { method: "POST", headers: {
+        authorization: `Bearer ${dataCapability.token}`, "content-type": "application/json",
+        "x-wingman-capability-nonce": crypto.randomUUID(),
+      }, body: JSON.stringify({ sessionId: dataSession.id, url, method: "GET" }) }), endpoint, "POST"))!;
+    };
+    const signedResponse = await sign(dataUrl);
+    expect(signedResponse.status).toBe(200);
+    const signed = await signedResponse.json();
+    const event = JSON.parse(Buffer.from(signed.token.slice(6), "base64").toString());
+    expect(verifyEvent(event)).toBe(true);
+    expect(event.pubkey).toBe(botPubkeyHex);
+    expect((await sign(dataUrl.replace(binding.appNpub, nip19.npubEncode("34".repeat(32))))).status).toBe(403);
+
+    registry.setEnabled("app-data", false, ownerNpub);
+    expect((await sign(dataUrl)).status).toBe(403);
+    registry.setEnabled("app-data", true, ownerNpub);
+    expect((await sign(dataUrl)).status).toBe(200);
+    const approval = registry.get("app-data")!;
+    registry.update("app-data", { ...approval, appDataBindings: [{ ...binding, appNpub: nip19.npubEncode("34".repeat(32)) }] }, ownerNpub);
+    expect((await sign(dataUrl)).status).toBe(403);
+    registry.update("app-data", approval, ownerNpub);
+    expect((await sign(dataUrl)).status).toBe(200);
+    sessions.get(dataSession.id)!.metadata!.flightdeckWorkspaceId = crypto.randomUUID();
+    expect((await sign(dataUrl)).status).toBe(403);
 
     expect(broker.listActiveCapabilities().filter(c=>["session-a","session-b"].includes(c.sessionId)).map((capability) => ({
       sessionId: capability.sessionId,

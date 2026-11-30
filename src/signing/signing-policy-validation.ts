@@ -1,3 +1,4 @@
+import { validateAppDataBinding } from "./app-data-binding";
 import { nip19 } from "nostr-tools";
 
 import {
@@ -137,7 +138,7 @@ export function validateSigningPolicyDraft(input: SigningPolicyDraft): SigningPo
     : [];
   const nostrKindRules = normalizeNostrKindRules(input.nostrKindRules, customKinds);
   if (!Array.isArray(input.nip98Targets)) throw new Error("nip98Targets must be an array");
-  if (operations.includes("nip98.sign") !== (input.nip98Targets.length > 0)) {
+  if (operations.includes("nip98.sign") !== (input.nip98Targets.length > 0 || Boolean(input.appDataBindings?.length))) {
     throw new Error("NIP-98 policies require targets and non-NIP-98 policies cannot define them");
   }
   const nip98Targets = input.nip98Targets.map((target) => {
@@ -171,5 +172,13 @@ export function validateSigningPolicyDraft(input: SigningPolicyDraft): SigningPo
     ...target.pathPrefixes.map((path) => `${target.origin}|prefix|${path}`),
   ]);
   if (new Set(targetKeys).size !== targetKeys.length) throw new Error("Signing policy contains duplicate NIP-98 targets");
-  return { id, name, description, enabled: input.enabled, operations, eventKinds, nostrKindRules, nip98Targets, assignments: validateAssignments(input.assignments) };
+  const assignments = validateAssignments(input.assignments);
+  if (input.appDataBindings !== undefined && !Array.isArray(input.appDataBindings)) throw new Error("appDataBindings must be an array");
+  const appDataBindings = input.appDataBindings?.map(validateAppDataBinding);
+  if (appDataBindings?.length && (!assignments.profileIds.length || !assignments.workspaceIds.length
+    || !operations.includes("nip98.sign") || appDataBindings.some(binding => !assignments.workspaceIds.includes(binding.workspaceId)))) {
+    throw new Error("App Data bindings require explicit profile and matching workspace assignments and NIP-98 signing");
+  }
+  return { id, name, description, enabled: input.enabled, operations, eventKinds, nostrKindRules, nip98Targets, assignments,
+    ...(appDataBindings ? { appDataBindings } : {}) };
 }

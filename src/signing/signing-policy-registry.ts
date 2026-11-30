@@ -1,3 +1,4 @@
+import { appDataSigningTarget, type AppDataBinding } from "./app-data-binding";
 import {
   type BrokerOperation,
   type Nip98ExtraTagRule,
@@ -44,6 +45,7 @@ export interface SigningPolicyDocument {
   eventKinds: number[];
   nostrKindRules: NostrKindConstraint[];
   nip98Targets: SigningPolicyNip98Target[];
+  appDataBindings?: AppDataBinding[];
   assignments: SigningPolicyAssignment;
   createdAt: string;
   createdBy: string;
@@ -53,7 +55,7 @@ export interface SigningPolicyDocument {
 
 export type SigningPolicyDraft = Pick<
   SigningPolicyDocument,
-  "id" | "name" | "description" | "enabled" | "operations" | "eventKinds" | "nostrKindRules" | "nip98Targets" | "assignments"
+  "id" | "name" | "description" | "enabled" | "operations" | "eventKinds" | "nostrKindRules" | "nip98Targets" | "assignments" | "appDataBindings"
 >;
 
 export interface SigningPolicyHistoryEntry {
@@ -216,6 +218,18 @@ export class SigningPolicyRegistry {
     const policy = clone(baseline);
     const addedTargets: Array<{ policyId: string; target: SigningPolicyNip98Target }> = [];
     for (const fragment of selected) {
+      for (const binding of fragment.appDataBindings ?? []) {
+        if (binding.workspaceId !== scope.workspaceId) continue;
+        if (!baseline.nip98?.targets?.some(target => target.origin === binding.origin
+          && target.pathPrefixes.includes(`/api/v4/flightdeck-pg/workspaces/${binding.workspaceId}`))) {
+          throw new Error(`Policy ${fragment.id} App Data origin is not a verified workspace backend`);
+        }
+        if (!policy.nip98) throw new Error("App Data binding requires NIP-98 signing");
+        policy.nip98.targets ??= [];
+        policy.nip98.targets.push(appDataSigningTarget(binding));
+        policy.appDataBindings ??= [];
+        policy.appDataBindings.push(clone(binding));
+      }
       policy.operations = sortedUnique([...policy.operations, ...fragment.operations]) as BrokerOperation[];
       if (fragment.operations.includes("nostr.sign")) {
         if (!policy.nostr) throw new Error(`Policy ${fragment.id} requires a baseline Nostr constraint`);

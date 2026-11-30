@@ -226,3 +226,30 @@ function draftFrom(policy: SigningPolicyDocument): SigningPolicyDraft {
   expect(restored.getHistory(first.id).map(entry => entry.revision)).toEqual([3, 2, 1]);
   expect(restored.resolveReferences({ profileId: "profile-a" })).not.toContainEqual({ id: first.id, revision: first.revision });
 });
+
+test("App Data bindings require explicit assignments and verified backend; persist independently of routing app", async () => {
+  const { nip19 } = await import("nostr-tools");
+  const workspaceId = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9";
+  const binding = { workspaceId, appNpub: nip19.npubEncode("12".repeat(32)), origin: "https://tower.example" };
+  const draft = { ...narrowDraft("app-data"), nip98Targets: [], appDataBindings: [binding],
+    assignments: { profileIds: ["profile-a"], workspaceIds: [workspaceId] } };
+  const { registry: saved, path } = registry();
+  const scopedBaseline = buildDefaultAgentCapabilityPolicy({ towerUrl: binding.origin, autopilotUrl: "https://autopilot.example", workspaceId });
+  for (const bad of [
+    { ...draft, assignments: { profileIds: [], workspaceIds: [workspaceId] } },
+    { ...draft, assignments: { profileIds: ["profile-a"], workspaceIds: [] } },
+    { ...draft, appDataBindings: [{ ...binding, workspaceId: "workspace" }] },
+    { ...draft, appDataBindings: [{ ...binding, appNpub: binding.appNpub.toUpperCase() }] },
+    { ...draft, appDataBindings: [{ ...binding, origin: "https://tower.example/path" }] },
+  ]) expect(() => saved.create(bad, "admin")).toThrow();
+  saved.create(draft, "admin");
+  const loaded = new SigningPolicyRegistry(new FileSigningPolicyStore(path), { forgejoCompletionUrl: completionUrl });
+  const targets = (profileId: string, workspace: string) => loaded.resolve({ profileId, workspaceId: workspace }, scopedBaseline)
+    .policy.nip98!.targets!.filter(target => target.pathPrefixes.some(prefix => prefix.startsWith("/api/v5")));
+  expect(targets("profile-a", workspaceId)).toHaveLength(1);
+  expect(targets("foreign-profile", workspaceId)).toHaveLength(0);
+  expect(targets("profile-a", crypto.randomUUID())).toHaveLength(0);
+  expect(() => loaded.resolve({ profileId: "profile-a", workspaceId }, baseline)).toThrow("verified workspace backend");
+  loaded.setEnabled(draft.id, false, "admin");
+  expect(targets("profile-a", workspaceId)).toHaveLength(0);
+});
