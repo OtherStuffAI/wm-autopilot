@@ -16,6 +16,7 @@ import { executeChildPipeline, validateChildPipelineSteps } from "./child-pipeli
 import type { AgentType } from "../config";
 import type { SessionSnapshot } from "../agents/process-manager";
 import { deliverSessionAgentMessage } from "../server/session-agent-message";
+import { failPipelineAgentTurn } from "./agent-turn-failure";
 import type { SessionApiContext } from "../server/session-api-routes";
 import { waitForSessionPromptReadiness } from "../server/session-readiness";
 import {
@@ -1009,6 +1010,7 @@ async function runAgentStep(input: PipelineRunnerInput & {
       bindActivityWebhook({ store: input.store, spec: input.activityWebhook, turnId: `${input.stepId}:${session.id}`,
         runId: input.runId, stepId: input.stepId, sessionId: session.id, receiptId: null, checkpoint: 0, prompt });
       deliveryAttempted = true;
+      const deliveredSessionId = session.id;
       const delivered = await deliverSessionAgentMessage({
         agentHost: sessionCtx.agentHost,
         buildAgentUrl: sessionCtx.buildAgentUrl,
@@ -1018,6 +1020,8 @@ async function runAgentStep(input: PipelineRunnerInput & {
         type: "user",
         pm2Name: session.pm2Name,
         adapter: sessionCtx.manager.getAdapter(session.id),
+        onTurnFailure: (error) => failPipelineAgentTurn({ store: input.store, runId: input.runId,
+          stepId: input.stepId, sessionId: deliveredSessionId, error }),
       });
       if (!delivered.ok) {
         throw new Error(delivered.message);

@@ -6,6 +6,8 @@ export interface SessionAgentMessageInput {
   sessionId?: string;
   beforeSend?: () => boolean;
   onSending?: () => void;
+  /** Reports native turn rejection after acceptance; acceptance itself is not completion. */
+  onTurnFailure?: (error: unknown) => void;
   deliveryId?: string;
   agentHost: string;
   buildAgentUrl: (host: string, port: number, path: string) => string | URL;
@@ -88,7 +90,7 @@ export async function deliverSessionAgentMessage(
       if (input.beforeSend && !input.beforeSend()) return { ok: false, status: 409, message: "Delivery claim is no longer current", certainty: "unsent" };
       input.onSending?.();
       sending = true;
-      await submitAdapterPrompt(input.adapter, input.content, input.type);
+      await submitAdapterPrompt(input.adapter, input.content, input.type, input.onTurnFailure);
       return { ok: true, status: 200, message: "", certainty: "accepted" };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
