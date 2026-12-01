@@ -1,0 +1,49 @@
+diff --git a/dist/index.js b/dist/index.js
+index 04492aee5c59991ef0d40b0752a62d4b93a21338..bed0a4727e6dd403890783b44d6c01d38d927641 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -141,7 +141,7 @@ function normalizeInput(input) {
+ import { spawn } from "child_process";
+ import { statSync } from "fs";
+ import path2 from "path";
+-import readline from "readline";
++import { StringDecoder } from "node:string_decoder";
+ import { createRequire } from "module";
+ var INTERNAL_ORIGINATOR_ENV = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
+ var TYPESCRIPT_SDK_ORIGINATOR = "codex_sdk_ts";
+@@ -293,14 +293,21 @@ var CodexExec = class {
+         });
+       }
+     );
+-    const rl = readline.createInterface({
+-      input: child.stdout,
+-      crlfDelay: Infinity
+-    });
++    // JSONL records are delimited by LF, not Unicode line/paragraph separators.
++    // readline splits U+2028/U+2029 inside otherwise valid JSON string values.
++    const decoder = new StringDecoder("utf8");
++    let pending = "";
+     try {
+-      for await (const line of rl) {
+-        yield line;
++      for await (const chunk of child.stdout) {
++        pending += decoder.write(chunk);
++        let boundary;
++        while ((boundary = pending.indexOf("\n")) !== -1) {
++          yield pending.slice(0, boundary);
++          pending = pending.slice(boundary + 1);
++        }
+       }
++      pending += decoder.end();
++      if (pending.length) yield pending;
+       if (spawnError) throw spawnError;
+       const { code, signal } = await exitPromise;
+       if (code !== 0 || signal) {
+@@ -309,7 +316,6 @@ var CodexExec = class {
+         throw new Error(`Codex Exec exited with ${detail}: ${stderrBuffer.toString("utf8")}`);
+       }
+     } finally {
+-      rl.close();
+       child.removeAllListeners();
+       try {
+         if (!child.killed) child.kill();

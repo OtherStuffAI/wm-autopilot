@@ -60,6 +60,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@openai/codex-sdk@0.164.0": "patches/@openai%2Fcodex-sdk@0.164.0.patch",
+  },
   "overrides": {
     "@hono/node-server": "1.19.15",
     "ajv": "8.20.0",

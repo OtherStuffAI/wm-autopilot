@@ -120,5 +120,8 @@
     "ws": "8.21.3",
     "prosemirror-view": "1.42.3",
     "proxy-addr": "2.0.8"
+  },
+  "patchedDependencies": {
+    "@openai/codex-sdk@0.164.0": "patches/@openai%2Fcodex-sdk@0.164.0.patch"
   }
 }
