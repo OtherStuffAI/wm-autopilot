@@ -3,6 +3,7 @@ import {
   type AgentInboxAckOutcome, type AgentInboxEnvelope, type AgentInboxRequestContext,
 } from './agent-inbox-client';
 import { beginActiveInboxAttempt } from './agent-inbox-origins';
+import { enrollmentNotificationStatus } from "./agent-inbox-enrollment";
 import { AgentInboxUnboundReadError, agentInboxScope, flowLinkedTaskMarkers, synthesizeInboxEvents, type AgentInboxContext } from './agent-inbox-scope';
 import type { AgentInboxStore } from './agent-inbox-store';
 import type { FlightDeckPgEvent } from './tower-client';
@@ -137,6 +138,16 @@ export class AgentInboxProcessor {
     // evidence before anything else; accepted work is acknowledged, never dispatched again.
     if (ledger?.startedAt && !ledger.handledAt && this.deps.reconcile && await this.deps.reconcile(record, n, ledger.startedAt)) {
       return this.finish(record, request, subscriptionId, n, 'handled', 'reconciled_in_flight');
+    }
+    // Only newly enrolled, notification-only bindings have this boundary. Existing inbox migrations retain recovery.
+    // Check before reading context or starting a session: copied recent history is still history.
+    if (store.get(record.subscriptionId)?.requireNotificationOnly) {
+      const status = enrollmentNotificationStatus(record.createdAt, n);
+      if (status === "invalid") {
+        this.lastError = new AgentInboxError(400, "agent_inbox_enrollment_timestamp_invalid", "malformed", "Fresh enrollment requires valid subscription and notification timestamps.");
+        return "halt";
+      }
+      if (status === "historical") return this.finish(record, request, subscriptionId, n, "suppressed", "before_enrollment");
     }
     const attempt = store.beginAttempt(record.subscriptionId, n.id, n.seq, n as any);
     if (attempt.attempts > this.maxAttempts) {
