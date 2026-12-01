@@ -76,7 +76,14 @@ export async function finalizePipelineAgentSession(input: FinalizePipelineAgentS
     }
   }
 
-  input.ctx.manager.updateSessionMetadata?.(input.sessionId, { nextAction: "stop" });
+  try {
+    input.ctx.manager.updateSessionMetadata?.(input.sessionId, { nextAction: "stop" });
+  } catch (error) {
+    input.store.addEvent({ runId: input.runId, stepId: input.stepId, level: "warn",
+      type: "agent_session_stop_metadata_failed",
+      message: error instanceof Error ? error.message : String(error),
+      data: { sessionId: input.sessionId } });
+  }
   const stopped = await input.ctx.manager.stopSession(input.sessionId);
   if (stopped) input.ctx.scheduleSessionArchive(input.sessionId, input.ctx.manager);
 }

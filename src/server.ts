@@ -600,6 +600,7 @@ const schedulerEngine = new SchedulerEngine({
     });
     markPromptStartupReady(session.id);
   },
+  isPipelineRunActive: (id) => pipelineStore.getRun(id)?.status === "running",
   runPipeline: async (job, input: JsonObject, onRunCreated, triggerAgent) => {
     if (!job.pipelineDefinitionId) {
       throw new Error("Pipeline trigger has no pipeline definition selected");

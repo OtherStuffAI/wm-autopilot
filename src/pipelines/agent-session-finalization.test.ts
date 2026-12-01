@@ -67,6 +67,14 @@ function createHarness(statuses: Array<"running" | "stable">) {
 }
 
 describe("pipeline agent session finalization", () => {
+  test.each(["ok", "error", "cancelled", null] as const)("still stops and archives when stop metadata cannot be persisted (%s)", async (status) => {
+    const harness = createHarness(["stable", "stable"]);
+    harness.ctx.manager.updateSessionMetadata = () => { throw new Error("metadata unavailable"); };
+    await finalizePipelineAgentSession({ ctx: harness.ctx, store: harness.store, runId: harness.run.id,
+      stepId: harness.step.id, sessionId: "session-1", callbackStatus: status, clock: harness.clock });
+    expect(harness.calls.slice(-2)).toEqual(["stop", "archive"]);
+  });
+
   test("does not stop a running turn and syncs before stopping after stable completion", async () => {
     const harness = createHarness(["running", "stable", "stable"]);
 

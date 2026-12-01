@@ -885,7 +885,7 @@ async function runOrResumeAgentStep(input: PipelineRunnerInput & {
     let result: Awaited<ReturnType<typeof waitForCallbackResult>> | null = null;
     try {
       result = await waitForCallbackResult(input.store, input.stepId, input.callbackTimeoutMs, () =>
-        Boolean(input.sessionApiContext.manager.getSession(latest.wingmanSessionId!)), latest.wingmanSessionId);
+        input.sessionApiContext.manager.getSession(latest.wingmanSessionId!)?.status === "running", latest.wingmanSessionId);
     } finally {
       await finalizePipelineAgentSession({
         ctx: input.sessionApiContext,
@@ -900,6 +900,9 @@ async function runOrResumeAgentStep(input: PipelineRunnerInput & {
     if (result.status === "cancelled") throw new PipelineCancelled(input.runId);
     if (result.status === "needs_input") throw new PipelineHalt("needs_input", result.result ?? {}, "Agent step needs input");
     return retainAgentFinalResponse(input.sessionApiContext, latest.wingmanSessionId, result.result ?? {}, { store: input.store, runId: input.runId, stepId: input.stepId });
+  }
+  if (latest?.wingmanSessionId) {
+    throw new Error(`Pipeline agent session ${latest.wingmanSessionId} is missing; inspect its saved work before explicitly retrying`);
   }
   return runAgentStep(input);
 }
@@ -958,6 +961,7 @@ async function runAgentStep(input: PipelineRunnerInput & {
     }
 
     let session: SessionSnapshot | null = null;
+    let deliveryAttempted = false;
     try {
       session = await sessionCtx.manager.createSession(
         agent,
@@ -1004,6 +1008,7 @@ async function runAgentStep(input: PipelineRunnerInput & {
         secrets: [input.callbackToken] });
       bindActivityWebhook({ store: input.store, spec: input.activityWebhook, turnId: `${input.stepId}:${session.id}`,
         runId: input.runId, stepId: input.stepId, sessionId: session.id, receiptId: null, checkpoint: 0, prompt });
+      deliveryAttempted = true;
       const delivered = await deliverSessionAgentMessage({
         agentHost: sessionCtx.agentHost,
         buildAgentUrl: sessionCtx.buildAgentUrl,
@@ -1019,11 +1024,11 @@ async function runAgentStep(input: PipelineRunnerInput & {
       }
 
       result = await waitForCallbackResult(input.store, input.stepId, input.callbackTimeoutMs, () =>
-        Boolean(sessionCtx.manager.getSession(session!.id)), session.id);
+        sessionCtx.manager.getSession(session!.id)?.status === "running", session.id);
       break;
     } catch (error) {
       lastError = error;
-      const canRetry = shouldRetryAgentStepError(error) && attempt < maxAttempts;
+      const canRetry = !deliveryAttempted && shouldRetryAgentStepError(error) && attempt < maxAttempts;
       if (!canRetry) {
         const latest = input.store.getStep(input.stepId);
         if (latest?.status === "running") {
@@ -1171,18 +1176,20 @@ async function waitForCallbackResult(
   sessionExists?: () => boolean,
   sessionId?: string,
 ): Promise<{ status: PipelineStatus; result: JsonObject | null; error: string | null }> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  // Recovery must retain the original deadline, not grant a fresh timeout.
+  const startedAt = Date.parse(store.getStep(stepId)?.startedAt ?? "");
+  const deadline = (Number.isFinite(startedAt) ? startedAt : Date.now()) + timeoutMs;
+  while (true) {
     const step = store.getStep(stepId);
     if (step && step.status !== "running") {
       return { status: step.status, result: step.output ?? step.result, error: step.error };
     }
+    if (Date.now() >= deadline) throw new PipelineCallbackTimeout(timeoutMs);
     if (sessionExists && !sessionExists()) {
-      throw new Error(`Pipeline agent session ${sessionId ?? "unknown"} disappeared before callback delivery`);
+      throw new Error(`Pipeline agent session ${sessionId ?? "unknown"} stopped or disappeared before callback delivery`);
     }
     await new Promise((resolve) => setTimeout(resolve, CALLBACK_POLL_MS));
   }
-  throw new PipelineCallbackTimeout(timeoutMs);
 }
 
 function parseAgentCallbackPayload(

@@ -43,6 +43,7 @@ export interface SchedulerEngineDeps {
   addPrompt: (sessionId: string, content: string) => void;
   dispatchPrompt: (session: SessionSnapshot) => void | Promise<void>;
   awaitSessionReadyForPrompt?: (session: SessionSnapshot, agent: AgentType) => Promise<void>;
+  isPipelineRunActive?: (runId: string) => boolean;
   runPipeline?: (job: ScheduledJob, input: JsonObject, onRunCreated?: (pipelineRunId: string) => void, pipelineAgent?: string) => Promise<string>;
   cleanupStopNextActionSessions?: (job: ScheduledJob) => Promise<SchedulerCleanupResult>;
   getInstanceIdentity?: () => WingmanInstanceIdentity | null;
@@ -222,7 +223,26 @@ class SchedulerEngine {
   /**
    * Core execution flow when a job triggers.
    */
+  private readonly activePipelineJobs = new Set<string>();
+
   private async onJobTriggered(jobId: string): Promise<SchedulerExecutionResult> {
+    const job = this.deps.store.getJob(jobId);
+    if (job?.actionType !== "pipeline") return this.executeTriggeredJob(jobId);
+    const running = this.deps.store.getJobRuns(jobId, 1000).some(run =>
+      run.pipelineRunId && this.deps.isPipelineRunActive?.(run.pipelineRunId));
+    if (this.activePipelineJobs.has(jobId) || running) {
+      console.log(`[scheduler] Job "${job.name}" skipped — previous pipeline is still running`);
+      return {};
+    }
+    this.activePipelineJobs.add(jobId);
+    try {
+      return await this.executeTriggeredJob(jobId);
+    } finally {
+      this.activePipelineJobs.delete(jobId);
+    }
+  }
+
+  private async executeTriggeredJob(jobId: string): Promise<SchedulerExecutionResult> {
     // Reload job from DB to get latest state
     const job = this.deps.store.getJob(jobId);
     if (!job) {

@@ -906,7 +906,7 @@ describe("runDeclarativePipeline", () => {
     expect(store.listSteps(run.id)[0]?.wingmanSessionId).toBe(sessionId);
   });
 
-  test("retries an agent step from the same persisted point after callback timeout", async () => {
+  test.each(["timeout", "stopped"])("does not replay a delivered agent step after %s", async (outcome) => {
     process.env.PIPELINE_AGENT_CALLBACK_TIMEOUT_RETRIES = "1";
     const store = makeStore();
     let createCount = 0;
@@ -977,7 +977,8 @@ describe("runDeclarativePipeline", () => {
           return session;
         },
         getSession(id: string) {
-          return sessions.get(id) ?? null;
+          const session = sessions.get(id);
+          return session && outcome === "stopped" && adapterSendCount > 0 ? { ...session, status: "stopped" } : session ?? null;
         },
         getAdapter(id: string) {
           return sessions.has(id) ? adapter : null;
@@ -1033,17 +1034,16 @@ describe("runDeclarativePipeline", () => {
       callbackOrigin: "http://callback.local",
     });
 
-    expect(run.status).toBe("ok");
-    expect(run.result?.agentRaw).toEqual({ answer: "retry delivered" });
-    expect(createCount).toBe(2);
-    expect(adapterSendCount).toBe(2);
+    expect(run.status).toBe("error");
+    expect(createCount).toBe(1);
+    expect(adapterSendCount).toBe(1);
     const [step] = store.listSteps(run.id);
-    expect(step?.status).toBe("ok");
-    expect(step?.wingmanSessionId).toBe("retry-codex-session-2");
+    expect(step?.status).toBe("error");
+    expect(step?.wingmanSessionId).toBe("retry-codex-session-1");
     await assertRuntimeViewer("agent-timeout-retries", store, run.id);
   });
 
-  test("retries an agent step with a fresh session after transient delivery failures", async () => {
+  test("does not replay an agent step after uncertain delivery failure", async () => {
     const store = makeStore();
     let createCount = 0;
     let adapterSendCount = 0;
@@ -1171,17 +1171,15 @@ describe("runDeclarativePipeline", () => {
       callbackOrigin: "http://callback.local",
     });
 
-    expect(run.status).toBe("ok");
-    expect(run.result?.agentRaw).toEqual({ answer: "delivery retry delivered" });
-    expect(createCount).toBe(3);
-    expect(adapterSendCount).toBe(3);
+    expect(run.status).toBe("error");
+    expect(createCount).toBe(1);
+    expect(adapterSendCount).toBe(1);
     await assertRuntimeViewer("agent-delivery-retries", store, run.id);
     const refs = store.evidence.list(run.id);
-    expect(refs.filter(ref => ref.kind === "executor_request").map(ref => ref.attempt)).toEqual([1, 2, 3]);
-    expect(refs.filter(ref => ref.kind === "returned_output").at(-1)!.attempt).toBe(3);
+    expect(refs.filter(ref => ref.kind === "executor_request").map(ref => ref.attempt)).toEqual([1]);
     const [step] = store.listSteps(run.id);
-    expect(step?.status).toBe("ok");
-    expect(step?.wingmanSessionId).toBe("delivery-retry-codex-session-3");
+    expect(step?.status).toBe("error");
+    expect(step?.wingmanSessionId).toBe("delivery-retry-codex-session-1");
   });
 
   test("runs parallel child steps and aggregates results", async () => {
@@ -1471,7 +1469,7 @@ describe("runDeclarativePipeline", () => {
     expect(store.listChildSteps(parent.id)[0]?.wingmanSessionId).toBe("session-2");
   });
 
-  test("relaunches an ordinary running agent step when its linked session is missing on resume", async () => {
+  test.each(["missing", "expired"])("does not replay an ordinary agent step after %s on resume", async (recovery) => {
     const store = makeStore();
     const definition: PipelineDefinitionRecord = { id: "orphan-resume", slug: "orphan-resume", name: "orphan-resume",
       scope: "user", ownerAlias: "alpha-beta-gamma", path: join(tempDir, "orphan-resume.json"),
@@ -1485,6 +1483,13 @@ describe("runDeclarativePipeline", () => {
     store.evidence.capture({ runId: run.id, stepId: step.id, kind: "executor_request", scope: "agent_invocation_prompt_persistent_session_not_full_conversation", value: { prompt: "Previously delivered invocation" }, attempt: 1 });
     store.setStepSession(step.id, "archived-session");
     store.setRunActiveStep(run.id, step.id);
+    if (recovery === "expired") {
+      const getStep = store.getStep.bind(store);
+      store.getStep = (id) => {
+        const record = getStep(id);
+        return record && id === step.id ? { ...record, startedAt: "2000-01-01T00:00:00.000Z" } : record;
+      };
+    }
     const replacement = { id: "replacement-session", agent: "codex", port: 49999, name: "replacement", status: "running",
       startedAt: new Date().toISOString(), workingDirectory: tempDir, command: [], logs: [], metadata: {} } as SessionSnapshot;
     const adapter = {
@@ -1505,7 +1510,7 @@ describe("runDeclarativePipeline", () => {
     let replacementLive = false;
     const sessionApiContext = { manager: {
       createSession: async () => { replacementLive = true; return replacement; },
-      getSession: (id: string) => replacementLive && id === replacement.id ? replacement : null,
+      getSession: (id: string) => recovery === "expired" && id === "archived-session" ? { ...replacement, id } : replacementLive && id === replacement.id ? replacement : null,
       getAdapter: (id: string) => id === replacement.id ? adapter : null,
       updateSessionMetadata: () => replacement,
       stopSession: async () => { replacementLive = false; return true; },
@@ -1516,12 +1521,11 @@ describe("runDeclarativePipeline", () => {
     const resumed = await resumeDeclarativePipeline({ store, sessionApiContext, definition, registry: builtinPipelineFunctions,
       input: definition.spec.input!, ownerNpub: "npub-test", ownerAlias: "alpha-beta-gamma", callbackOrigin: "http://callback.local" }, run.id);
 
-    if (resumed?.status !== "ok") throw new Error(resumed?.error ?? "orphan resume failed");
-    expect(resumed?.status).toBe("ok");
-    expect(resumed?.result?.agentRaw).toEqual({ recovered: true });
-    expect(store.getStep(step.id)?.wingmanSessionId).toBe("replacement-session");
-    expect(store.evidence.list(run.id).filter(ref => ref.kind === "executor_request").map(ref => ref.attempt)).toEqual([1, 2]);
-    expect(store.evidence.list(run.id).findLast(ref => ref.kind === "returned_output")!.attempt).toBe(2);
+    expect(resumed?.status).toBe("error");
+    expect(resumed?.error).toContain(recovery === "missing" ? "inspect its saved work" : "callback");
+    expect(replacementLive).toBe(false);
+    expect(store.getStep(step.id)?.wingmanSessionId).toBe("archived-session");
+    expect(store.evidence.list(run.id).filter(ref => ref.kind === "executor_request").map(ref => ref.attempt)).toEqual([1]);
     await assertRuntimeViewer("orphan-agent-resume", store, run.id);
   });
 

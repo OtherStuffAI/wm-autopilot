@@ -105,6 +105,49 @@ function createCleanupEngine(
 }
 
 describe("SchedulerEngine pipeline job bookkeeping", () => {
+  test("coalesces concurrent ticks and permits a new run after completion", async () => {
+    const store = new SchedulerStore(join(tempDir, "wingman.db"));
+    const job = createPipelineJob(store);
+    let release!: () => void;
+    let calls = 0;
+    const engine = createEngine(store, async (_job, _input, onCreated) => {
+      calls++;
+      onCreated?.("active-run");
+      await new Promise<void>(resolve => { release = resolve; });
+      return "active-run";
+    });
+    const first = engine.executeJob(job.id);
+    await Promise.resolve();
+    expect(await engine.executeJob(job.id)).toEqual({});
+    expect(calls).toBe(1);
+    release();
+    await first;
+    const second = engine.executeJob(job.id);
+    await Promise.resolve();
+    expect(calls).toBe(2);
+    release();
+    await second;
+    expect(store.getJobRuns(job.id)).toHaveLength(2);
+  });
+
+  test("coalesces a recovered active pipeline but releases a terminal one", async () => {
+    const store = new SchedulerStore(join(tempDir, "wingman.db"));
+    const job = createPipelineJob(store);
+    const old = store.recordRun(job.id);
+    store.linkPipelineRun(old, "recovered");
+    let active = true;
+    let calls = 0;
+    const engine = new SchedulerEngine({ store, validateRunIdentity() {},
+      createSession: async () => { throw new Error("unexpected"); }, addPrompt() {}, dispatchPrompt() {},
+      getInstanceIdentity: () => identity, isPipelineRunActive: () => active,
+      runPipeline: async () => { calls++; return "new"; } });
+    expect(await engine.executeJob(job.id)).toEqual({});
+    expect(calls).toBe(0);
+    active = false;
+    await engine.executeJob(job.id);
+    expect(calls).toBe(1);
+  });
+
   test("does not schedule a disabled pipeline job", () => {
     const store = new SchedulerStore(join(tempDir, "wingman.db"));
     const active = createPipelineJob(store);
