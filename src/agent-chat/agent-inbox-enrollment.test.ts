@@ -33,7 +33,7 @@ function harness(notifications: AgentInboxEnvelope[], safe = true, failFirstAck 
     store, dispatch: async (_record, event) => { dispatched.push(event.entity_id!); }, record: () => {},
     client: {
       createSubscription: async () => ({ created: true, recipient_npub: "npub1bot", cursor: "tower~0",
-        subscription: { id: "tower", consumer_id: "consumer", floor_at: "2026-11-30T01:41:41.000Z", policy_version: 1, acked_through_seq: 0 } }),
+        subscription: { id: "tower", consumer_id: "consumer", floor_at: safe ? createdAt : "2026-11-30T01:41:41.000Z", policy_version: 1, acked_through_seq: 0 } }),
       list: async () => ({ subscription_id: "tower", notifications, next_cursor: "tower~1", has_more: false }),
       context: async (_request, id) => {
         contexts.push(id);
@@ -77,15 +77,22 @@ describe("fresh inbox enrollment", () => {
     expect(h.dispatched).toEqual(["existing"]);
   });
 
-  test("missing source or enrollment timestamps cannot dispatch or advance", async () => {
-    for (const [occurredAt, subscriptionTime] of [[undefined, createdAt], [createdAt, "invalid"]]) {
+  test("missing source or Tower floor timestamps halt without dispatch or cursor advance", async () => {
+    for (const [occurredAt, floorTime] of [[undefined, createdAt], [createdAt, "invalid"]]) {
       const h = harness([notification("invalid", occurredAt)]);
-      expect(await h.poll({ createdAt: subscriptionTime })).toMatchObject({ code: "agent_inbox_enrollment_timestamp_invalid" });
+      h.store.update("sub", { floorAt: floorTime, cursor: "tower~0", towerSubscriptionId: "tower" });
+      expect(await h.poll()).toMatchObject({ status: "halt", code: "agent_inbox_enrollment_timestamp_invalid" });
       expect(h.contexts).toEqual([]);
       expect(h.dispatched).toEqual([]);
       expect(h.acks).toEqual([]);
       expect(h.store.get("sub")?.cursor).toBe("tower~0");
     }
+  });
+
+  test("host clock ahead of Tower does not suppress a fresh mention", async () => {
+    const h = harness([notification("fresh", createdAt)]);
+    expect((await h.poll({ createdAt: "2026-12-01T01:42:41.000Z" })).status).toBe("idle");
+    expect(h.dispatched).toEqual(["fresh"]);
   });
 
   test("timestamp offsets compare as instants and equality remains eligible", () => {

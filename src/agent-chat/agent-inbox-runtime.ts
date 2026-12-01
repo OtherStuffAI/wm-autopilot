@@ -64,7 +64,7 @@ export class AgentInboxProcessor {
   private fail(record: WorkspaceSubscriptionRecord, error: unknown): InboxPollResult {
     const e = error instanceof AgentInboxError ? error : new AgentInboxError(0, 'internal_error', 'transient', error instanceof Error ? error.message : String(error));
     this.deps.store.update(record.subscriptionId, { lastErrorCode: e.code, lastErrorClass: e.errorClass, lastErrorAt: new Date().toISOString() });
-    if (e.errorClass === 'auth') return { status: 'halt', code: e.code, message: e.message };
+    if (e.errorClass === 'auth' || e.code === "agent_inbox_enrollment_timestamp_invalid") return { status: 'halt', code: e.code, message: e.message };
     if (e.errorClass === 'unsupported') return { status: 'unsupported', code: 'agent_inbox_unsupported', message: 'Tower does not offer the strict agent inbox (agent_notifications.v1); no fallback is used.' };
     return { status: 'backoff', code: e.code, message: e.message };
   }
@@ -141,10 +141,11 @@ export class AgentInboxProcessor {
     }
     // Only newly enrolled, notification-only bindings have this boundary. Existing inbox migrations retain recovery.
     // Check before reading context or starting a session: copied recent history is still history.
-    if (store.get(record.subscriptionId)?.requireNotificationOnly) {
-      const status = enrollmentNotificationStatus(record.createdAt, n);
+    const enrollment = store.get(record.subscriptionId);
+    if (enrollment?.requireNotificationOnly) {
+      const status = enrollmentNotificationStatus(enrollment.floorAt ?? "", n);
       if (status === "invalid") {
-        this.lastError = new AgentInboxError(400, "agent_inbox_enrollment_timestamp_invalid", "malformed", "Fresh enrollment requires valid subscription and notification timestamps.");
+        this.lastError = new AgentInboxError(400, "agent_inbox_enrollment_timestamp_invalid", "malformed", "Fresh enrollment requires valid Tower floor and notification timestamps.");
         return "halt";
       }
       if (status === "historical") return this.finish(record, request, subscriptionId, n, "suppressed", "before_enrollment");
