@@ -16,6 +16,12 @@ and key custody. The vendored E1 core (`src/crypto/workspace-e1*.ts`) is byte-id
 
    A `standard` report, a rollback below the pin, equivocation, lock, restart, missing keys or an
    unknown state all refuse execution; none of them falls back to plaintext handling.
+
+   **Policy catch-up:** when NStack's head is ahead of custody, the poll walks the ordered signed
+   `policies` chain one generation at a time, even while paused. Custody verifies each step against
+   its own pinned head. Same-epoch steps (fence, pause) apply as policy updates; a new epoch takes
+   the bot's roll grant against exactly that step. A gap, a forged step or an equivocating chain
+   stops the walk.
 2. **Legacy gate.** The subscription's existing poll, inbox or stream owner asks the E1 runtime first,
    and gets one of three answers:
    - **Drop:** the workspace is encrypted, so legacy events are ignored.
@@ -24,7 +30,11 @@ and key custody. The vendored E1 core (`src/crypto/workspace-e1*.ts`) is byte-id
    - **Hold:** the status is unknown. No legacy fetch, no hydration and no cursor acknowledgement
      happen, and probing retries with bounded backoff (2 s, doubling, up to 60 s).
 
-   While a FIPS event stream is healthy, E1 is polled on the same cadence inside that owner.
+   While a FIPS event stream is healthy, E1 is polled on the same cadence inside that owner. In the
+   strict agent inbox (every new Connect subscription), the E1 decision comes first: encrypted and
+   unknown workspaces never touch the legacy notification-only ceiling or inbox routes, which Tower
+   refuses for encrypted workspaces. Only a positively standard workspace verifies its ceiling and
+   polls the inbox.
 3. **Dispatch.** Admitted min-refs are paged from `GET /encryption/instructions` using the opaque
    `cursor`/`next_cursor`. Each poll handles at most 10 pages of 100 and 1 execution.
    - The in-memory continuation moves past a page only once every item on it is settled or
@@ -86,8 +96,9 @@ from the Flight Deck web pilot with its test vector.
    terminal. Rows are bound to the accepting owner: only that owner's subscription for the bot
    recovers them, and the grant install additionally needs the restricted-host gate.
 7. **Grant.** Once the holder issues the grant, the poll fetches the bot's own grant and installs it
-   with `invite` trust from the stored pin only. Delegates cannot pass free-form trust or sign raw
-   proofs.
+   with `invite` trust from the stored pin only, against the policy the signed anchor names (IA[8]),
+   never the latest head. It then catches up along the policy chain. Delegates cannot pass free-form
+   trust or sign raw proofs.
 
 ## Restricted Pi executor
 

@@ -142,9 +142,13 @@ export class WorkspaceE1NStackClient implements WorkspaceE1DispatchTransport, Wo
   }
 
   /** Signed epoch/policy chain from the atomic state read (verified by the keyring, never trusted here). */
-  async getEncryptionStateEvents(workspaceId: string): Promise<{ epochs: Event[]; policyEvent: Event | null }> {
+  async getEncryptionStateEvents(workspaceId: string): Promise<{ epochs: Event[]; policyEvent: Event | null; policies: Event[] }> {
     const { json } = await this.request("GET", `${BASE}/workspaces/${enc(workspaceId)}/encryption/state`);
-    return { epochs: Array.isArray(json?.epochs) ? json.epochs : [], policyEvent: json?.policy_event ?? null };
+    return {
+      epochs: Array.isArray(json?.epochs) ? json.epochs : [],
+      policyEvent: json?.policy_event ?? null,
+      policies: Array.isArray(json?.policies) ? json.policies.filter((p: any) => p && typeof p.id === "string") : [],
+    };
   }
 
   /** Invite anchor visible to this bot (requires live membership; NStack returns 404 otherwise). */

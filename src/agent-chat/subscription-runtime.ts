@@ -3923,16 +3923,21 @@ export class WorkspaceSubscriptionManager {
           ...(this.agentInboxFetch ? { fetchImpl: this.agentInboxFetch } : {}),
         };
         try {
-          const ceiling = ceilingVerified || !this.inboxStore.get(subscriptionId)?.requireNotificationOnly
-            ? null
-            : await ensureNotificationOnlyCeiling(context);
-          if (ceiling?.status === 'verified') ceilingVerified = true;
-          const e1Gate = !ceiling || ceiling.status === 'verified' ? await this.pollWorkspaceE1(record, identity) : 'hold';
-          result = ceiling && ceiling.status !== 'verified'
-            ? ceiling
-            : e1Gate === 'hold'
-              ? { status: 'backoff', code: 'e1_status_unknown', message: 'Encrypted workspace status is not yet known.' }
-              : await processor.pollOnce(record, context);
+          // E1 status first (read-only until encrypted is confirmed). Encrypted workspaces are served only by the E1
+          // poll: Tower refuses the legacy ceiling and inbox writes there, so neither is attempted. Unknown status
+          // touches neither. Only a positively standard workspace verifies its ceiling and polls the inbox.
+          const e1Gate = await this.pollWorkspaceE1(record, identity);
+          if (e1Gate === 'drop') {
+            result = { status: 'idle' };
+          } else if (e1Gate === 'hold') {
+            result = { status: 'backoff', code: 'e1_status_unknown', message: 'Encrypted workspace status is not yet known.' };
+          } else {
+            const ceiling = ceilingVerified || !this.inboxStore.get(subscriptionId)?.requireNotificationOnly
+              ? null
+              : await ensureNotificationOnlyCeiling(context);
+            if (ceiling?.status === 'verified') ceilingVerified = true;
+            result = ceiling && ceiling.status !== 'verified' ? ceiling : await processor.pollOnce(record, context);
+          }
         } catch (error) {
           result = { status: 'backoff', code: getErrorDetailCode(error) ?? 'agent_inbox_failed', message: error instanceof Error ? error.message : String(error) };
         } finally {

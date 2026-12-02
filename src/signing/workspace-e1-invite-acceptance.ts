@@ -5,6 +5,7 @@ import type { BotKeyRecord } from "../identity/bot-key-store";
 import type { WorkspaceE1ExpectationStore } from "../agent-chat/workspace-e1-expectation-store";
 import { E1TowerHttpError, WorkspaceE1NStackClient, type E1TowerContext } from "../agent-chat/workspace-e1-nstack-client";
 import type { E1PendingInvite, WorkspaceE1PendingInvites } from "../agent-chat/workspace-e1-pending-invite-store";
+import { advanceE1PolicyChain } from "../agent-chat/workspace-e1-policy-chain";
 import type { WorkspaceE1BrokerCustody } from "./workspace-e1-broker-ops";
 import { decodeE1InviteToken, E1InviteTokenError } from "./workspace-e1-invite-token";
 
@@ -184,7 +185,10 @@ export async function recoverPendingInvites(input: {
       continue;
     }
     const [grants, events] = await Promise.all([input.client.listRecipientGrants(input.workspaceId), input.client.getEncryptionStateEvents(input.workspaceId)]);
-    const policyEvent = events.policyEvent;
+    // Bootstrap against the policy the signed anchor names (IA[8]), never the latest head: the
+    // workspace may have fenced or rolled since the invite. The chain walk below then catches up.
+    const anchorPolicyId = verifyInviteAnchorEvent(row.anchor_event).policy_digest;
+    const policyEvent = events.policies.find((event) => event.id === anchorPolicyId);
     if (!policyEvent) continue;
     for (const grantEvent of grants) {
       try {
@@ -196,11 +200,16 @@ export async function recoverPendingInvites(input: {
         if (error instanceof E1Error) continue; // not this invite's grant, or not yet verifiable
         throw error;
       }
+      // A walk that stops early keeps the steps custody verified; the next poll resumes from there.
+      const chain = await advanceE1PolicyChain({
+        custody: input.custody, workspaceId: input.workspaceId, botPubkeyHex: input.botPubkeyHex,
+        policies: events.policies, epochs: events.epochs, loadGrants: async () => grants, withBotSecretKey: input.withBotSecretKey,
+      });
       const status = input.custody.getStatus(input.botPubkeyHex, input.workspaceId);
       if (status.mode === "encrypted_active" || status.mode === "encrypted_paused") {
         input.expectations.markVerified({
           workspace_uuid: input.workspaceId, mode: status.mode, policy_generation: status.policy_generation,
-          policy_event_id: policyEvent.id, active_epoch: status.active_epoch,
+          policy_event_id: chain.headPolicyEventId ?? policyEvent.id, active_epoch: status.active_epoch,
         });
       }
       input.pendingInvites.setState(row.workspace_uuid, row.bot_pubkey, row.anchor_event_id, "installed");

@@ -7,6 +7,7 @@ import type { E1InstructionOutcome, WorkspaceE1ExecutionStore } from "./workspac
 import type { WorkspaceE1ExpectationStore } from "./workspace-e1-expectation-store";
 import type { WorkspaceE1PendingInvites } from "./workspace-e1-pending-invite-store";
 import { recoverPendingInvites } from "../signing/workspace-e1-invite-acceptance";
+import { advanceE1PolicyChain } from "./workspace-e1-policy-chain";
 import { E1TowerHttpError, WorkspaceE1NStackClient, type E1MinRefInstruction, type E1TowerContext } from "./workspace-e1-nstack-client";
 
 /**
@@ -153,8 +154,9 @@ export class WorkspaceE1SubscriptionRuntime {
           withBotSecretKey: (fn) => this.deps.withBotSecretKey(record, fn),
         }).catch((error) => console.warn(`[workspace-e1] subscription=${record.subscriptionId} invite recovery failed: ${errorCode(error)}`));
       }
+      // Custody follows the signed chain even while paused, so a fence is held before any later resume.
+      await this.followPolicyChain(record, client, workspaceId, botPubkeyHex, state);
       if (observation.expectation.observed_mode !== "encrypted_active") return { status: "refused", reason: "encrypted_paused" };
-      await this.installHolderLineageRolls(record, client, workspaceId, botPubkeyHex, state.active_epoch);
       if (this.deps.executorReady && !this.deps.executorReady()) return { status: "refused", reason: "e1_executor_unavailable" };
       return await this.drain(record, client, workspaceId, botPubkeyHex);
     } finally {
@@ -190,31 +192,33 @@ export class WorkspaceE1SubscriptionRuntime {
   }
 
   /**
-   * Holder-lineage recovery: when NStack's active epoch is ahead of custody, install roll grants
-   * addressed to this bot. The keyring verifies each grant against its own held epoch (no trust input,
-   * no raw key leaves custody) and persists protected state; verified pins then advance.
+   * Policy catch-up: when NStack's head is ahead of custody (a same-epoch fence or pause, or an epoch
+   * roll), walk the signed chain one generation at a time. Custody verifies each step against its
+   * own pinned head (no trust input, no raw key leaves custody) and persists protected state; the
+   * verified pins then advance.
    */
-  private async installHolderLineageRolls(record: WorkspaceSubscriptionRecord, client: WorkspaceE1NStackClient, workspaceId: string, botPubkeyHex: string, serverActiveEpoch: number | null): Promise<void> {
+  private async followPolicyChain(record: WorkspaceSubscriptionRecord, client: WorkspaceE1NStackClient, workspaceId: string, botPubkeyHex: string, state: { active_epoch: number | null; policy_generation: number | null }): Promise<void> {
     const status = this.deps.custody.getStatus(botPubkeyHex, workspaceId);
-    if (status.lock_state === "locked" || status.active_epoch < 1 || !serverActiveEpoch || serverActiveEpoch <= status.active_epoch) return;
+    if (status.lock_state === "locked" || status.active_epoch < 1) return;
+    const behind = (state.active_epoch ?? 0) > status.active_epoch || (state.policy_generation ?? 0) > status.policy_generation;
+    if (!behind) return;
     try {
-      const [grants, events] = await Promise.all([client.listRecipientGrants(workspaceId), client.getEncryptionStateEvents(workspaceId)]);
-      const policyEvent = events.policyEvent;
-      if (!policyEvent) return;
-      for (const grantEvent of grants) {
-        await this.deps.withBotSecretKey(record, async (botSecretKey) => await this.deps.custody.installWorkspaceGrant({
-          botPubkeyHex, botSecretKey, grantEvent, epochEvents: events.epochs, policyEvent, boundWorkspaceId: workspaceId,
-        })).catch(() => undefined); // already-held or non-roll grants are refused by the keyring; that is expected
-      }
+      const events = await client.getEncryptionStateEvents(workspaceId);
+      const result = await advanceE1PolicyChain({
+        custody: this.deps.custody, workspaceId, botPubkeyHex, policies: events.policies, epochs: events.epochs,
+        loadGrants: () => client.listRecipientGrants(workspaceId),
+        withBotSecretKey: (fn) => this.deps.withBotSecretKey(record, fn),
+      });
+      if (result.error) console.warn(`[workspace-e1] subscription=${record.subscriptionId} policy catch-up stopped: ${errorCode(result.error)}`);
       const after = this.deps.custody.getStatus(botPubkeyHex, workspaceId);
-      if (after.active_epoch > status.active_epoch && (after.mode === "encrypted_active" || after.mode === "encrypted_paused")) {
+      if (result.advanced > 0 && result.headPolicyEventId && (after.mode === "encrypted_active" || after.mode === "encrypted_paused")) {
         this.deps.expectations.markVerified({
           workspace_uuid: workspaceId, mode: after.mode, policy_generation: after.policy_generation,
-          policy_event_id: policyEvent.id, active_epoch: after.active_epoch,
+          policy_event_id: result.headPolicyEventId, active_epoch: after.active_epoch,
         });
       }
     } catch (error) {
-      console.warn(`[workspace-e1] subscription=${record.subscriptionId} roll install failed: ${errorCode(error)}`);
+      console.warn(`[workspace-e1] subscription=${record.subscriptionId} policy catch-up failed: ${errorCode(error)}`);
     }
   }
 

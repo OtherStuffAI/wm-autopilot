@@ -6,6 +6,7 @@ import {
   computeCapabilitySetDigest,
   encodeBase64Url,
   hexToBytes,
+  parsePolicyManifestEvent,
   randomUuidV4,
   signE1Event,
   verifyWriteManifestEvent,
@@ -95,11 +96,15 @@ export interface NStackDoubleState {
   activeEpoch: number;
   epochs: Event[];
   policyEvent: Event | null;
+  /** Ordered signed policy chain served as `policies` (Tower returns generation 1 ascending). */
+  policies: Event[];
   grants: Event[];
   anchors: Map<string, Event>;
   proofs: Event[];
   /** Accept the next RP but answer 503 (lost ack). */
   dropNextProofAck: boolean;
+  /** Legacy agent-inbox access profile for the bot (standard workspaces only). */
+  notificationProfile: string | null;
 }
 
 const MESSAGE_WRITE_FIELDS = new Set(["e1", "expected_policy_generation", "expected_membership_revision", "thread_id", "create_thread"]);
@@ -108,8 +113,8 @@ export function startNStackDouble(initial: { policyEventId: string; members: str
   const state: NStackDoubleState = {
     mode: "encrypted_active", policyGeneration: 1, policyEventId: initial.policyEventId, members: [...initial.members],
     stateFailure: null, instructions: [], revisions: new Map(), messages: [], receipts: new Map(), writes: [], requests: [],
-    capabilities: ["flightdeck_pg_v1", "workspace_e1_v1"], pageLimit: 100, activeEpoch: 1, epochs: [], policyEvent: null, grants: [],
-    anchors: new Map(), proofs: [], dropNextProofAck: false,
+    capabilities: ["flightdeck_pg_v1", "workspace_e1_v1"], pageLimit: 100, activeEpoch: 1, epochs: [], policyEvent: null, policies: [], grants: [],
+    anchors: new Map(), proofs: [], dropNextProofAck: false, notificationProfile: null,
   };
   const server = Bun.serve({
     port: 0,
@@ -125,7 +130,7 @@ export function startNStackDouble(initial: { policyEventId: string; members: str
         return Response.json({
           mode: state.mode, policy_generation: state.policyGeneration, policy_event_id: state.policyEventId, active_epoch: state.activeEpoch,
           epoch_event_id: null, key_id: null, membership_revision: 1, current_member_pubkeys: [...state.members].sort(),
-          epochs: state.epochs, policy_event: state.policyEvent,
+          epochs: state.epochs, policy_event: state.policyEvent, policies: state.policies,
         });
       }
       if (req.method === "GET" && path === "/api/v4/flightdeck-pg/service") {
@@ -173,6 +178,10 @@ export function startNStackDouble(initial: { policyEventId: string; members: str
         const body = JSON.parse(bodyText);
         const extra = Object.keys(body).filter((key) => !MESSAGE_WRITE_FIELDS.has(key));
         if (extra.length) return Response.json({ error: `plaintext fields: ${extra}`, code: "plaintext_write_rejected" }, { status: 422 });
+        // Like Tower: a write must name the current policy generation.
+        if (body.expected_policy_generation !== state.policyGeneration) {
+          return Response.json({ error: "policy generation changed", code: "authority_changed" }, { status: 409 });
+        }
         const m = body.e1.m_event as Event;
         const manifest = verifyWriteManifestEvent(m);
         const receipt = {
@@ -186,6 +195,23 @@ export function startNStackDouble(initial: { policyEventId: string; members: str
       if (req.method === "GET" && receiptMatch) {
         const receipt = state.receipts.get(receiptMatch[1]!);
         return receipt ? Response.json({ content_receipt: receipt, instruction_receipt: null }) : Response.json({ error: "receipt not found", code: "receipt_not_found" }, { status: 404 });
+      }
+      if (path.startsWith(`${base}/agent-notifications`)) {
+        // Like Tower's workspace-e1-guard: an encrypted workspace refuses every legacy inbox write.
+        if (req.method !== "GET" && state.mode !== "standard") {
+          return Response.json({ error: "Encrypted workspaces do not support this route", code: "unsupported_crypto_capability" }, { status: 409 });
+        }
+        const floorAt = new Date(Date.now() - 60_000).toISOString();
+        if (path === `${base}/agent-notifications/access-profile`) {
+          if (req.method === "PUT") state.notificationProfile = "notification_only";
+          return Response.json({ actor_npub: BOT_NPUB, profile: state.notificationProfile });
+        }
+        if (req.method === "POST" && path === `${base}/agent-notifications/subscriptions`) {
+          return Response.json({ recipient_npub: BOT_NPUB, created: true, subscription: { id: "tower-sub", consumer_id: "c", floor_at: floorAt, policy_version: 1, acked_through_seq: 0 }, cursor: "tower-sub~c0" }, { status: 201 });
+        }
+        if (req.method === "GET" && path === `${base}/agent-notifications`) {
+          return Response.json({ subscription_id: "tower-sub", notifications: [], next_cursor: "tower-sub~c0", has_more: false });
+        }
       }
       return Response.json({ error: "not found", code: "not_found" }, { status: 404 });
     },
@@ -208,4 +234,38 @@ export function admitOwnerMessage(state: NStackDoubleState, message: Awaited<Ret
     content_digest: message.enc.contentDigest, author_pubkey: OWNER_PK, i_event: message.iEvent, m_event: message.mEvent,
     container_ref: { kind: "inline" },
   });
+}
+
+/**
+ * Publishes a committed owner policy change as NStack would after accepting it: the policy joins the
+ * ordered chain and becomes the head, a new epoch event joins the epochs, and grants are served.
+ */
+export function publishPolicyChange(state: NStackDoubleState, change: { policyEvent: Event; epochEvent: Event | null; grantEvents: readonly Event[] }) {
+  const policy = parsePolicyManifestEvent(change.policyEvent);
+  state.policies.push(change.policyEvent);
+  state.policyEvent = change.policyEvent;
+  state.policyEventId = change.policyEvent.id;
+  state.policyGeneration = Number(policy.generation);
+  state.mode = policy.mode;
+  state.activeEpoch = Number(policy.active_epoch);
+  if (change.epochEvent) state.epochs.push(change.epochEvent);
+  state.grants.push(...change.grantEvents);
+}
+
+/** OpenAI-compatible streaming model double that answers every chat turn with `reply` (no tool calls). */
+export function startReplyModelDouble(reply: string) {
+  const requests: unknown[] = [];
+  const base = { id: "x", object: "chat.completion.chunk", created: 0, model: "probe" };
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (!url.pathname.endsWith("/chat/completions")) return Response.json({ data: [{ id: "probe" }] });
+      requests.push(await req.json());
+      const chunk = { ...base, choices: [{ index: 0, delta: { role: "assistant", content: reply }, finish_reason: "stop" }] };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  return { requests, url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
 }

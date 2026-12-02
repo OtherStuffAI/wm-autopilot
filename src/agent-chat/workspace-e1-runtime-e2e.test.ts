@@ -23,8 +23,8 @@ import { WorkspaceE1SubscriptionRuntime } from "./workspace-e1-subscription-runt
 import type { WorkspaceE1ModelRunner } from "./workspace-e1-dispatch";
 import { createFileProtectedStatePersistence } from "../signing/workspace-e1-protected-state";
 import {
-  BOT_NPUB, BOT_PK, BOT_SK, CHAN_ID, OWNER_NPUB, OWNER_PK, WS_ID,
-  admitOwnerMessage, createOwnerMentionMessage, createOwnerWorkspace, startNStackDouble,
+  BOT_NPUB, BOT_PK, BOT_SK, CHAN_ID, OWNER_NPUB, OWNER_PK, OWNER_SK, WS_ID,
+  admitOwnerMessage, createOwnerMentionMessage, createOwnerWorkspace, publishPolicyChange, startNStackDouble,
 } from "./workspace-e1-runtime.test-helper";
 
 /**
@@ -161,6 +161,8 @@ async function buildRuntime(opts: BuildOptions) {
 
   const runtime = new WorkspaceE1SubscriptionRuntime({
     expectations, store, custody: broker.workspaceE1Custody,
+    // Loopback double: plain fetch, never the process-global Tower connection registry (data/wingman.db).
+    createClient: (context) => new WorkspaceE1NStackClient({ ...context, backendConnectionId: null, subscriptionId: null }),
     pendingInvites,
     custodyInstallAllowed: () => (opts.isolatedHostRefusal?.() ?? null) === null,
     withBotSecretKey: async (_subscription, fn) => await fn(new Uint8Array(BOT_SK)),
@@ -545,6 +547,101 @@ describe("E1 runtime repairs (7ea re-review)", () => {
   }, 30_000);
 });
 
+type Rt = Awaited<ReturnType<typeof buildRuntime>>;
+/** Owner fences (same epoch, paused), NStack accepts it, and the owner commits. */
+async function fencePolicy(rt: Rt) {
+  const prepared = await rt.owner.ownerRing.prepareCompromiseFence({ workspace_uuid: WS_ID, issuerSecretKey: OWNER_SK, createdAt: rt.nowSeconds });
+  await rt.owner.ownerRing.commitPreparedPolicyChange({ workspace_uuid: WS_ID, candidate_id: prepared.candidate_id, acceptedPolicyEventId: prepared.candidate_id });
+  publishPolicyChange(rt.nstack.state, prepared);
+  return prepared;
+}
+/** Owner rolls to a new epoch (resuming from a fence when `recovery`), granting `recipients`. */
+async function rollPolicy(rt: Rt, recipients: string[] = [BOT_PK], recovery = true) {
+  const prepared = await rt.owner.ownerRing.prepareEpochRotation({
+    workspace_uuid: WS_ID, issuerSecretKey: OWNER_SK, recipientPubkeys: recipients, currentMemberPubkeys: [OWNER_PK, BOT_PK],
+    membershipRevision: 1, compromiseRecovery: recovery, createdAt: rt.nowSeconds,
+  });
+  await rt.owner.ownerRing.commitPreparedPolicyChange({ workspace_uuid: WS_ID, candidate_id: prepared.candidate_id, acceptedPolicyEventId: prepared.candidate_id });
+  publishPolicyChange(rt.nstack.state, prepared);
+  return prepared;
+}
+const custodyOf = (rt: Rt) => rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID);
+
+describe("E1 policy chain catch-up (ENC-12 finding 4)", () => {
+  const seedChain = (rt: Rt) => {
+    rt.nstack.state.epochs = [rt.owner.init.epochEvent];
+    rt.nstack.state.policyEvent = rt.owner.init.policyEvent;
+    rt.nstack.state.policies = [rt.owner.init.policyEvent];
+  };
+  const fence = fencePolicy;
+  const roll = rollPolicy;
+  const freshRuntime = async (opts: Partial<BuildOptions> = {}) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-chain-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, runnerFactory: () => stubRunner(), ...opts });
+    seedChain(rt);
+    return { rt, dataDir };
+  };
+
+  test("a same-epoch fence is applied while paused (no dispatch); the rolled resume catches up and the reply names the head generation", async () => {
+    const { rt } = await freshRuntime();
+    await fence(rt);
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toEqual({ status: "refused", reason: "encrypted_paused" });
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 2, mode: "encrypted_paused", compromise_fence: "fenced", active_epoch: 1 });
+    expect(rt.expectations.verifiedFloor(WS_ID)).toBe(2);
+    expect(rt.nstack.state.writes).toEqual([]);
+
+    await roll(rt);
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Resumed ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    expect(message.enc.header.policy_generation).toBe("3");
+    admitOwnerMessage(rt.nstack.state, message);
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ status: "encrypted", dispatched: 1 });
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 3, mode: "encrypted_active", active_epoch: 2 });
+    expect(rt.expectations.verifiedFloor(WS_ID)).toBe(3);
+    expect(rt.nstack.state.writes).toHaveLength(1);
+    expect(JSON.parse(rt.nstack.state.writes[0]!.bodyText).expected_policy_generation).toBe(3);
+    expect(rt.store.getInstructionOutcome(WS_ID, message.instructionUuid)).toBeNull();
+  }, 30_000);
+
+  test("a gapped, forged or rolled-back chain advances nothing past the last verified step", async () => {
+    const { rt } = await freshRuntime();
+    const fenced = await fence(rt);
+    // Gap: the head moved to generation 2, but the chain omits it.
+    rt.nstack.state.policies = [rt.owner.init.policyEvent];
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 1, mode: "encrypted_active" });
+    // Forged: generation 2 with a broken signature.
+    rt.nstack.state.policies = [rt.owner.init.policyEvent, { ...fenced.policyEvent, sig: "0".repeat(128) }];
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 1, mode: "encrypted_active" });
+    expect(rt.expectations.verifiedFloor(WS_ID)).toBe(1);
+    // The genuine step applies; a later report below it is a rollback and lowers nothing.
+    rt.nstack.state.policies = [rt.owner.init.policyEvent, fenced.policyEvent];
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt).policy_generation).toBe(2);
+    Object.assign(rt.nstack.state, { policyGeneration: 1, policyEventId: rt.owner.init.policyEvent.id, mode: "encrypted_active", policies: [rt.owner.init.policyEvent] });
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ status: "refused" });
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 2, mode: "encrypted_paused" });
+    expect(rt.expectations.verifiedFloor(WS_ID)).toBe(2);
+    expect(rt.nstack.state.writes).toEqual([]);
+  }, 30_000);
+
+  test("caught-up custody survives restart at the head generation and refuses restore below it", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-chain-restart-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const stateDir = join(dataDir, "workspace-e1-state");
+    const { rt } = await freshRuntime({ dataDir, protectedStateDir: stateDir });
+    await fence(rt);
+    await roll(rt);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 3, active_epoch: 2 });
+    const restarted = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, protectedStateDir: stateDir, installGrant: false, owner: rt.owner, runnerFactory: () => stubRunner() });
+    expect(await restarted.controlPlane.restoreAllPersisted()).toEqual([{ botPubkeyHex: BOT_PK, workspaceUuid: WS_ID, ok: true }]);
+    expect(custodyOf(restarted)).toMatchObject({ policy_generation: 3, mode: "encrypted_active", active_epoch: 2 });
+    expect(restarted.expectations.verifiedFloor(WS_ID)).toBe(3);
+  }, 30_000);
+});
+
 describe("E1 out-of-band invite acceptance (wm-e1-invite v1)", () => {
   const controlCall = async (rt: Awaited<ReturnType<typeof buildRuntime>>, op: string, body: Record<string, unknown>, via: "owner" | "delegated" = "delegated") => {
     const url = new URL(`http://127.0.0.1/api/workspace-encryption/control/${op}`);
@@ -562,6 +659,7 @@ describe("E1 out-of-band invite acceptance (wm-e1-invite v1)", () => {
     rt.nstack.state.anchors.set(anchorEvent.id, anchorEvent);
     rt.nstack.state.epochs = [rt.owner.init.epochEvent];
     rt.nstack.state.policyEvent = rt.owner.init.policyEvent;
+    rt.nstack.state.policies = [rt.owner.init.policyEvent];
   };
   const issueGrant = async (rt: Awaited<ReturnType<typeof buildRuntime>>) => {
     const granted = await rt.owner.ownerRing.issueInviteKeyGrants({
@@ -601,6 +699,44 @@ describe("E1 out-of-band invite acceptance (wm-e1-invite v1)", () => {
     const bytes = scanDir(dataDir);
     expect(bytes).not.toContain(secretB64);
     expect(bytes).not.toContain(Buffer.from(rt.owner.invite.inviteSecret!).toString("hex"));
+  }, 30_000);
+
+  test("policy fenced after the invite: the bot installs at the anchor's policy and walks to the head", async () => {
+    const { rt } = await fresh();
+    publish(rt);
+    expect(await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) })).toMatchObject({ status: 200, body: { state: "rp_accepted" } });
+    await issueGrant(rt);
+    await fencePolicy(rt);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 2, mode: "encrypted_paused", held_epochs: ["1"] });
+    expect(rt.pendingInvites.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("installed");
+    expect(rt.expectations.verifiedFloor(WS_ID)).toBe(2);
+    await rollPolicy(rt);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 3, mode: "encrypted_active", active_epoch: 2 });
+  }, 30_000);
+
+  test("policy rolled before the bot installs: it installs at the anchor's policy, then takes its roll grant to the head", async () => {
+    const { rt } = await fresh();
+    publish(rt);
+    expect(await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) })).toMatchObject({ status: 200 });
+    await issueGrant(rt);
+    await rollPolicy(rt, [BOT_PK], false);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt)).toMatchObject({ policy_generation: 2, mode: "encrypted_active", active_epoch: 2 });
+    expect(rt.pendingInvites.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("installed");
+  }, 30_000);
+
+  test("an invite whose anchor policy is absent from the chain installs nothing", async () => {
+    const { rt } = await fresh();
+    publish(rt);
+    expect(await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) })).toMatchObject({ status: 200 });
+    await issueGrant(rt);
+    await fencePolicy(rt);
+    rt.nstack.state.policies = rt.nstack.state.policies.slice(1); // the head alone, without the anchored generation
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(custodyOf(rt).held_epochs).toEqual([]);
+    expect(rt.pendingInvites.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("rp_accepted");
   }, 30_000);
 
   test("refuses wrong origin, workspace, pin, recipient, non-member and host-off without posting any RP", async () => {
