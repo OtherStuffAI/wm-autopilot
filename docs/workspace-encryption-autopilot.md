@@ -63,6 +63,31 @@ and key custody. The vendored E1 core (`src/crypto/workspace-e1*.ts`) is byte-id
 - **Boot restore:** every persisted blob is restored, floored at the verified pin, before
   subscriptions start. A failure wipes that bot's custody (fail closed).
 
+## Out-of-band invite acceptance
+
+The token format is `wm-e1-invite` v1; see `docs/contract/e1-invite-token-v1.md`, vendored verbatim
+from the Flight Deck web pilot with its test vector.
+
+1. **Delivery.** The owner, or an owner-space `sessions:manage` delegate, posts
+   `accept-invite {botNpub, inviteToken}`. The token never travels through chat, tasks, logs or
+   models.
+2. **Gates.** The restricted-executor host flag must be ON and no native session may be active.
+   The token's origin must equal the origin of the owner's single existing subscription for that bot
+   and workspace. All requests use that subscription's transport; the token URL is never fetched.
+3. **Preconditions.** The workspace is marked expected-encrypted first. The bot must already be a
+   workspace member, admitted by the owner UI; otherwise the call returns `bot_not_workspace_member`.
+4. **Anchor check.** The invite anchor is verified in custody. It must be `known_recipient` for this
+   bot, and the token pins must equal the signed anchor.
+5. **Recipient proof.** The proof is signed in custody and the invite secret is wiped. The
+   non-secret pin and the exact signed proof are persisted before posting; if persisting fails,
+   nothing is posted.
+6. **Recovery.** A lost acknowledgement or a restart leaves the row `rp_pending`, and the
+   subscription poll reposts the identical proof (NStack replays it). A definitive refusal is
+   terminal.
+7. **Grant.** Once the holder issues the grant, the poll fetches the bot's own grant and installs it
+   with `invite` trust from the stored pin only. Delegates cannot pass free-form trust or sign raw
+   proofs.
+
 ## Restricted Pi executor
 
 - **Pi binary:** pinned to `@earendil-works/pi-coding-agent@0.83.0`, the real `dist/cli.js`,
@@ -108,6 +133,9 @@ and key custody. The vendored E1 core (`src/crypto/workspace-e1*.ts`) is byte-id
   - While the host holds E1 custody, ProcessManager refuses every native session (create, rebind,
     warm-restart rehydrate).
   - When a workspace is first marked encrypted, native sessions bound to it are stopped.
+  - With the flag ON, the terminal/PTY (including its WebSocket), managed apps (including boot
+    autostart) and pipelines are also disabled. The first harness inventory is therefore: restricted
+    E1 executors only, with no PTY, apps, pipelines or native agents.
   - This qualifies only an isolated restricted-executor host, not a general multi-agent host.
 
 ## Residual gates

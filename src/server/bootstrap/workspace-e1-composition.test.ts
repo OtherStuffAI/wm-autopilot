@@ -37,6 +37,7 @@ function setup(nativeSessions: any[] = [], env: Record<string, string> = {}) {
     getSession: () => null,
     getRuntimeContext: () => null,
     listNativeSessions: () => nativeSessions,
+    listSubscriptions: () => [],
     stopNativeSession: async (id) => { stopped.push(id); },
     wingmanUrl: "http://127.0.0.1:1",
     env,
@@ -85,7 +86,7 @@ describe("workspace E1 composition guards", () => {
     expect(runtime.refuseNativeSession(OTHER_WS)).toBeNull();
     for (const op of ["install-grant", "apply-policy", "restore"]) {
       const url = new URL(`http://127.0.0.1/api/workspace-encryption/control/${op}`);
-      const res = await runtime.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: "npub1x", workspaceId: WS }) }), url, "POST", { ownerNpub: "npub1owner" });
+      const res = await runtime.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: "npub1x", workspaceId: WS }) }), url, "POST", { ownerNpub: "npub1owner", via: "owner" });
       expect(res?.status).toBe(409);
       expect(((await res!.json()) as any).code).toBe(E1_REFUSE_HOST_MODE_OFF);
     }
@@ -107,7 +108,7 @@ describe("workspace E1 composition guards", () => {
     // Install is still refused if a native session is somehow present (e.g. adopted before the flag).
     natives.push({ id: "pre-existing", status: "running", metadata: {} });
     const url = new URL("http://127.0.0.1/api/workspace-encryption/control/install-grant");
-    const res = await runtime.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: "npub1x", workspaceId: WS }) }), url, "POST", { ownerNpub: "npub1owner" });
+    const res = await runtime.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: "npub1x", workspaceId: WS }) }), url, "POST", { ownerNpub: "npub1owner", via: "owner" });
     expect(((await res!.json()) as any).code).toBe(E1_REFUSE_NATIVE_ACTIVE);
   });
 

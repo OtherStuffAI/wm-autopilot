@@ -167,7 +167,7 @@ export interface ApiRoutesContext {
   /** Binds `/api/mcp/wingman/*` callers to their presented session capability before any handler runs. */
   mcpCallerGate?: (request: Request, url: URL) => Promise<Response | null>;
   /** Owner-authorized encrypted-workspace custody control plane (`/api/workspace-encryption/control/*`). */
-  workspaceE1ControlPlane?: { handle(request: Request, url: URL, method: string, principal: { ownerNpub: string } | null): Promise<Response | null> };
+  workspaceE1ControlPlane?: { handle(request: Request, url: URL, method: string, principal: { ownerNpub: string; via: "owner" | "delegated" } | null): Promise<Response | null> };
   workspaceDelegationStore: WorkspaceDelegationStore;
   sessionDispatchService?: SessionDispatchService;
 
@@ -359,7 +359,7 @@ function createResolvedApiRouteHandler(ctx: ApiRoutesContext) {
       const ownerSigned = controlAuthContext.session
         || (controlAuthContext.authMethod === "nip98" && !controlAuthContext.delegatedByBot && !controlAuthContext.capabilitySessionId);
       const ownerNpub = ownerSigned ? getEffectiveOwnerNpub(controlAuthContext) : null;
-      const response = await ctx.workspaceE1ControlPlane.handle(request, url, method, ownerNpub ? { ownerNpub } : null);
+      const response = await ctx.workspaceE1ControlPlane.handle(request, url, method, ownerNpub ? { ownerNpub, via: "owner" } : null);
       if (response) return response;
     }
 

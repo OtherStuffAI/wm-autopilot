@@ -142,7 +142,7 @@ function createTestBroker(opts: {
     }
     const url = new URL(`http://127.0.0.1:3699/api/workspace-encryption/control/${op}`);
     const req = new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: BOT_NPUB, workspaceId: WS_ID, ...rest }) });
-    return (await controlPlane.handle(req, url, "POST", { ownerNpub: OWNER_NPUB }))!;
+    return (await controlPlane.handle(req, url, "POST", { ownerNpub: OWNER_NPUB, via: "owner" }))!;
   };
 
   return { broker, sessionId, token: issued.token, botRecord, call, custodyCall, controlPlane, expectations };

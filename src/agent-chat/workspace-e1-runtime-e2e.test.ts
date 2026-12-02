@@ -3,7 +3,8 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bytesToHex, decodeBase64Url, verifyWriteManifestEvent } from "../crypto/workspace-e1.ts";
+import { bytesToHex, decodeBase64Url, verifyInviteAnchorEvent, verifyWriteManifestEvent } from "../crypto/workspace-e1.ts";
+import { restrictedHostRouteRefusal } from "../server/e1-restricted-host-routes";
 import { decodeMessagePayload } from "../crypto/e1-private-payloads.ts";
 import { E1_PI_TOOL_NAMES } from "../agents/pi-e1/e1-pi-tool-contract.ts";
 import { resolveE1PiBinaries } from "../agents/pi-e1/restricted-pi-runtime.ts";
@@ -16,6 +17,7 @@ import { createWorkspaceE1ToolGateway } from "../flightdeck-pg/workspace-e1-tool
 import { E1ExecutorRegistry, RestrictedPiE1ModelRunner } from "./workspace-e1-executor";
 import { WorkspaceE1ExecutionStore } from "./workspace-e1-execution-store";
 import { WorkspaceE1ExpectationStore } from "./workspace-e1-expectation-store";
+import { WorkspaceE1PendingInviteStore, type WorkspaceE1PendingInvites } from "./workspace-e1-pending-invite-store";
 import { WorkspaceE1NStackClient, type E1TowerContext } from "./workspace-e1-nstack-client";
 import { WorkspaceE1SubscriptionRuntime } from "./workspace-e1-subscription-runtime";
 import type { WorkspaceE1ModelRunner } from "./workspace-e1-dispatch";
@@ -76,6 +78,10 @@ interface BuildOptions {
   protectedStateDir?: string;
   isolatedHostRefusal?: () => string | null;
   owner?: Awaited<ReturnType<typeof createOwnerWorkspace>>;
+  /** Override the durable invite store (e.g. one whose writes fail). */
+  pendingInvites?: WorkspaceE1PendingInvites;
+  /** Trusted subscription origin override for invite origin-binding tests. */
+  subscriptionOrigin?: string;
 }
 
 async function buildRuntime(opts: BuildOptions) {
@@ -95,10 +101,18 @@ async function buildRuntime(opts: BuildOptions) {
   } as any);
   const expectations = new WorkspaceE1ExpectationStore(join(opts.dataDir, "workspace-e1.db"));
   const store = new WorkspaceE1ExecutionStore(join(opts.dataDir, "workspace-e1.db"));
-  cleanups.push(() => { expectations.close(); store.close(); });
+  const inviteStore = new WorkspaceE1PendingInviteStore(join(opts.dataDir, "workspace-e1.db"));
+  const pendingInvites = opts.pendingInvites ?? inviteStore;
+  cleanups.push(() => { expectations.close(); store.close(); inviteStore.close(); });
   const controlPlane = new WorkspaceE1ControlPlane({
     custody: broker.workspaceE1Custody, expectations, keyVault, isolatedHostRefusal: opts.isolatedHostRefusal,
     botKeyStore: { getActiveKeyForBotNpub: (npub) => (npub === BOT_NPUB ? botRecord : null) },
+    invites: {
+      pendingInvites,
+      // The single trusted subscription for (owner, bot, workspace); its transport is the only one used.
+      findTrustedSubscriptions: ({ ownerNpub, botNpub, workspaceId }) => ownerNpub === OWNER_NPUB && botNpub === BOT_NPUB && workspaceId === WS_ID
+        ? [{ backendBaseUrl: opts.subscriptionOrigin ?? nstack.url, context: towerContext }] : [],
+    },
   });
 
   if (opts.installGrant !== false) {
@@ -143,6 +157,8 @@ async function buildRuntime(opts: BuildOptions) {
 
   const runtime = new WorkspaceE1SubscriptionRuntime({
     expectations, store, custody: broker.workspaceE1Custody,
+    pendingInvites,
+    custodyInstallAllowed: () => (opts.isolatedHostRefusal?.() ?? null) === null,
     withBotSecretKey: async (_subscription, fn) => await fn(new Uint8Array(BOT_SK)),
     createModelRunner: (subscription) => opts.runnerFactory?.() ?? new RestrictedPiE1ModelRunner({
       registry: executors, subscription,
@@ -154,7 +170,7 @@ async function buildRuntime(opts: BuildOptions) {
       timeoutMs: 40_000,
     }),
   });
-  return { owner, nstack, broker, controlPlane, expectations, store, executors, runtime, record, towerContext, botRecord, autopilotUrl, nowSeconds };
+  return { owner, nstack, broker, controlPlane, expectations, store, executors, runtime, record, towerContext, botRecord, autopilotUrl, nowSeconds, pendingInvites };
 }
 
 function scanDir(dir: string): string {
@@ -467,9 +483,169 @@ describe("E1 runtime repairs (7ea re-review)", () => {
     cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
     const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, installGrant: false, isolatedHostRefusal: () => "e1_isolated_host_required", runnerFactory: () => stubRunner() });
     const url = new URL("http://127.0.0.1/api/workspace-encryption/control/install-grant");
-    const res = await rt.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: BOT_NPUB, workspaceId: WS_ID, grantEvent: {} }) }), url, "POST", { ownerNpub: OWNER_NPUB });
+    const res = await rt.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: BOT_NPUB, workspaceId: WS_ID, grantEvent: {} }) }), url, "POST", { ownerNpub: OWNER_NPUB, via: "owner" });
     expect(res?.status).toBe(409);
     expect(((await res!.json()) as any).code).toBe("e1_isolated_host_required");
     expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual([]);
   }, 30_000);
+});
+
+describe("E1 out-of-band invite acceptance (wm-e1-invite v1)", () => {
+  const controlCall = async (rt: Awaited<ReturnType<typeof buildRuntime>>, op: string, body: Record<string, unknown>, via: "owner" | "delegated" = "delegated") => {
+    const url = new URL(`http://127.0.0.1/api/workspace-encryption/control/${op}`);
+    const res = (await rt.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: BOT_NPUB, ...body }) }), url, "POST", { ownerNpub: OWNER_NPUB, via }))!;
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const tokenFor = (rt: Awaited<ReturnType<typeof buildRuntime>>, overrides: Partial<Record<"origin" | "workspace" | "keyCommitment", string>> = {}, anchorEvent = rt.owner.invite.anchorEvent, secret = rt.owner.invite.inviteSecret!) => {
+    const anchor = verifyInviteAnchorEvent(anchorEvent);
+    return Buffer.from(JSON.stringify([
+      "wm-e1-invite", "1", overrides.origin ?? new URL(rt.nstack.url).origin, overrides.workspace ?? WS_ID, anchor.inviter_pubkey, anchorEvent.id,
+      anchor.epoch_manifest_digest, overrides.keyCommitment ?? anchor.key_commitment, Buffer.from(secret).toString("base64url"),
+    ])).toString("base64url");
+  };
+  const publish = (rt: Awaited<ReturnType<typeof buildRuntime>>, anchorEvent = rt.owner.invite.anchorEvent) => {
+    rt.nstack.state.anchors.set(anchorEvent.id, anchorEvent);
+    rt.nstack.state.epochs = [rt.owner.init.epochEvent];
+    rt.nstack.state.policyEvent = rt.owner.init.policyEvent;
+  };
+  const issueGrant = async (rt: Awaited<ReturnType<typeof buildRuntime>>) => {
+    const granted = await rt.owner.ownerRing.issueInviteKeyGrants({
+      workspace_uuid: WS_ID, inviterSecretKey: new Uint8Array(32).fill(0x11), anchorEvent: rt.owner.invite.anchorEvent,
+      recipientProofEvent: rt.nstack.state.proofs[0]!, inviteSecret: rt.owner.invite.inviteSecret!,
+    });
+    rt.nstack.state.grants = [...granted.grantEvents];
+  };
+  const fresh = async (opts: Partial<BuildOptions> = {}) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-invite-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, installGrant: false, runnerFactory: () => stubRunner(), ...opts });
+    return { rt, dataDir };
+  };
+
+  test("delegated accept persists the pin and exact RP before posting, wipes the secret, then self-installs the grant", async () => {
+    const { rt, dataDir } = await fresh();
+    publish(rt);
+    const secretB64 = Buffer.from(rt.owner.invite.inviteSecret!).toString("base64url");
+    const accepted = await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) });
+    expect(accepted).toMatchObject({ status: 200, body: { state: "rp_accepted", workspace_uuid: WS_ID } });
+    expect(rt.expectations.isEncryptedExpected(WS_ID)).toBe(true);
+    expect(rt.nstack.state.proofs).toHaveLength(1);
+    const row = rt.pendingInvites.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!;
+    expect(row.state).toBe("rp_accepted");
+    expect(row.rp_event.id).toBe(rt.nstack.state.proofs[0]!.id);
+    // Replay of the same token posts nothing new.
+    expect(await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) })).toMatchObject({ status: 409, body: { code: "invite_already_accepted" } });
+    expect(rt.nstack.state.proofs).toHaveLength(1);
+
+    await issueGrant(rt);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual(["1"]);
+    expect(rt.pendingInvites.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("installed");
+    expect(rt.expectations.verifiedFloor(WS_ID)).toBe(1);
+    expect(await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) })).toMatchObject({ status: 409, body: { code: "invite_already_installed" } });
+    const bytes = scanDir(dataDir);
+    expect(bytes).not.toContain(secretB64);
+    expect(bytes).not.toContain(Buffer.from(rt.owner.invite.inviteSecret!).toString("hex"));
+  }, 30_000);
+
+  test("refuses wrong origin, workspace, pin, recipient, non-member and host-off without posting any RP", async () => {
+    const cases: Array<{ name: string; setup: (rt: Awaited<ReturnType<typeof buildRuntime>>) => Promise<string> | string; opts?: Partial<BuildOptions>; code: string }> = [
+      { name: "origin", opts: { subscriptionOrigin: "https://other-tower.example" }, setup: (rt) => tokenFor(rt), code: "invite_origin_mismatch" },
+      { name: "token origin", setup: (rt) => tokenFor(rt, { origin: "https://evil.example" }), code: "invite_origin_mismatch" },
+      { name: "workspace", setup: (rt) => tokenFor(rt, { workspace: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" }), code: "invite_subscription_not_found" },
+      { name: "pin", setup: (rt) => tokenFor(rt, { keyCommitment: Buffer.alloc(32, 7).toString("base64url") }), code: "invite_pin_mismatch" },
+      { name: "recipient", setup: async (rt) => {
+        const other = rt.owner.ownerRing.createInviteAnchor({ workspace_uuid: WS_ID, inviterSecretKey: new Uint8Array(32).fill(0x11), anchor_mode: "known_recipient", binding_mode: "oob_secret_hmac", recipient_pubkey: OWNER_PK });
+        publish(rt, other.anchorEvent);
+        return tokenFor(rt, {}, other.anchorEvent, other.inviteSecret!);
+      }, code: "invite_recipient_mismatch" },
+      { name: "membership", setup: (rt) => { rt.nstack.state.members = [OWNER_PK]; return tokenFor(rt); }, code: "bot_not_workspace_member" },
+      { name: "host off", opts: { isolatedHostRefusal: () => "e1_restricted_executor_host_mode_off" }, setup: (rt) => tokenFor(rt), code: "e1_restricted_executor_host_mode_off" },
+    ];
+    for (const testCase of cases) {
+      const { rt } = await fresh(testCase.opts);
+      publish(rt);
+      const token = await testCase.setup(rt);
+      const result = await controlCall(rt, "accept-invite", { inviteToken: token });
+      expect({ name: testCase.name, code: result.body.code }).toEqual({ name: testCase.name, code: testCase.code });
+      expect(rt.nstack.state.proofs).toHaveLength(0);
+    }
+  }, 60_000);
+
+  test("persist failure means no RP is posted", async () => {
+    const failing: WorkspaceE1PendingInvites = {
+      insertPending: () => { throw new Error("disk full"); },
+      get: () => null, hasAnchor: () => false, listActive: () => [], setState: () => {},
+    };
+    const { rt } = await fresh({ pendingInvites: failing });
+    publish(rt);
+    const result = await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) });
+    expect(result.status).toBeGreaterThanOrEqual(400);
+    expect(rt.nstack.state.proofs).toHaveLength(0);
+    expect(rt.nstack.state.requests.some((r) => r.method === "POST" && r.path.endsWith("/recipient-proofs"))).toBe(false);
+  }, 30_000);
+
+  test("lost RP ack + restart reposts the identical RP, then installs the grant", async () => {
+    const { rt, dataDir } = await fresh();
+    publish(rt);
+    rt.nstack.state.dropNextProofAck = true;
+    expect(await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) })).toMatchObject({ status: 200, body: { state: "rp_pending" } });
+    expect(rt.nstack.state.proofs).toHaveLength(1); // NStack committed it; the ack was lost
+
+    // Restart: fresh store and runtime objects over the same durable database.
+    const reopened = new WorkspaceE1PendingInviteStore(join(dataDir, "workspace-e1.db"));
+    cleanups.push(() => reopened.close());
+    const restartedRuntime = new WorkspaceE1SubscriptionRuntime({
+      expectations: new WorkspaceE1ExpectationStore(join(dataDir, "workspace-e1.db")), store: rt.store, custody: rt.broker.workspaceE1Custody,
+      pendingInvites: reopened, custodyInstallAllowed: () => true,
+      withBotSecretKey: async (_s, fn) => await fn(new Uint8Array(BOT_SK)), createModelRunner: () => stubRunner(),
+    });
+    await restartedRuntime.poll(rt.record, rt.towerContext);
+    const posts = rt.nstack.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/recipient-proofs"));
+    expect(posts).toHaveLength(2);
+    expect(rt.nstack.state.proofs).toHaveLength(1); // same signed RP replayed, never a second proof
+    expect(reopened.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("rp_accepted");
+
+    await issueGrant(rt);
+    await restartedRuntime.poll(rt.record, rt.towerContext);
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual(["1"]);
+    expect(reopened.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("installed");
+  }, 30_000);
+
+  test("a definitive refusal on repost is terminal and installs nothing", async () => {
+    const { rt } = await fresh();
+    publish(rt);
+    rt.nstack.state.dropNextProofAck = true;
+    await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) });
+    await issueGrant(rt);
+    rt.nstack.state.members = [OWNER_PK]; // bot removed before recovery
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.pendingInvites.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)).toMatchObject({ state: "rp_refused", refusal_code: "recipient_not_workspace_member" });
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual([]);
+  }, 30_000);
+
+  test("delegated raw install requires the stored pin; free-form trust and raw RP signing are owner-only", async () => {
+    const { rt } = await fresh();
+    publish(rt);
+    expect(await controlCall(rt, "install-grant", { workspaceId: WS_ID, grantEvent: {} })).toMatchObject({ status: 409, body: { code: "invite_pin_required" } });
+    expect(await controlCall(rt, "install-grant", { workspaceId: WS_ID, grantEvent: {}, trust: { kind: "invite" } })).toMatchObject({ status: 409, body: { code: "invite_pin_required" } });
+    expect(await controlCall(rt, "sign-recipient-proof", { workspaceId: WS_ID, anchorEvent: rt.owner.invite.anchorEvent })).toMatchObject({ status: 403, body: { code: "owner_only" } });
+    // Delegated install with the stored pin works once the invite is accepted.
+    await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) });
+    await issueGrant(rt);
+    const installed = await controlCall(rt, "install-grant", {
+      workspaceId: WS_ID, grantEvent: rt.nstack.state.grants[0], epochEvents: [rt.owner.init.epochEvent], policyEvent: rt.owner.init.policyEvent,
+    });
+    expect(installed.status).toBe(200);
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual(["1"]);
+  }, 30_000);
+
+  test("restricted host refuses terminal, apps and pipelines routes", () => {
+    for (const path of ["/api/terminal/ws", "/api/terminal/pin", "/api/apps", "/api/apps/app-1/actions", "/api/pipelines/run", `/api/owners/${OWNER_NPUB}/apps`, `/api/owners/${OWNER_NPUB}/pipelines/x`]) {
+      expect(restrictedHostRouteRefusal(path, true)?.status).toBe(403);
+      expect(restrictedHostRouteRefusal(path, false)).toBeNull();
+    }
+    expect(restrictedHostRouteRefusal("/api/sessions", true)).toBeNull();
+    expect(restrictedHostRouteRefusal("/api/mcp/wingman/flightdeck", true)).toBeNull();
+  });
 });

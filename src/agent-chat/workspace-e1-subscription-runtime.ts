@@ -5,6 +5,8 @@ import type { WorkspaceSubscriptionRecord } from "./types";
 import { WorkspaceE1Dispatcher, type WorkspaceE1ModelRunner } from "./workspace-e1-dispatch";
 import type { E1InstructionOutcome, WorkspaceE1ExecutionStore } from "./workspace-e1-execution-store";
 import type { WorkspaceE1ExpectationStore } from "./workspace-e1-expectation-store";
+import type { WorkspaceE1PendingInvites } from "./workspace-e1-pending-invite-store";
+import { recoverPendingInvites } from "../signing/workspace-e1-invite-acceptance";
 import { E1TowerHttpError, WorkspaceE1NStackClient, type E1MinRefInstruction, type E1TowerContext } from "./workspace-e1-nstack-client";
 
 /**
@@ -35,6 +37,10 @@ export interface WorkspaceE1SubscriptionRuntimeDeps {
   withBotSecretKey: <T>(subscription: WorkspaceSubscriptionRecord, fn: (secretKey: Uint8Array) => Promise<T>) => Promise<T>;
   /** True when the restricted executor (isolated host, pinned Pi, configured model) can run; checked before any claim. */
   executorReady?: () => boolean;
+  /** Durable out-of-band invite pins; recovery reposts exact RPs and installs the bot's own invite grant. */
+  pendingInvites?: WorkspaceE1PendingInvites;
+  /** Host gate for key installation (restricted-executor host ON, no native sessions). */
+  custodyInstallAllowed?: () => boolean;
   nowSeconds?: () => number;
   nowMs?: () => number;
 }
@@ -132,9 +138,21 @@ export class WorkspaceE1SubscriptionRuntime {
         console.warn(`[workspace-e1] subscription=${record.subscriptionId} workspace=${workspaceId} refused: ${observation.reason}`);
         return { status: "refused", reason: observation.reason };
       }
-      if (observation.expectation.observed_mode !== "encrypted_active") return { status: "refused", reason: "encrypted_paused" };
       const botPubkeyHex = this.botPubkey(record);
       if (!botPubkeyHex) return { status: "refused", reason: "invalid_bot_identity" };
+      if (this.deps.pendingInvites) {
+        await recoverPendingInvites({
+          pendingInvites: this.deps.pendingInvites,
+          custody: this.deps.custody,
+          expectations: this.deps.expectations,
+          client,
+          workspaceId,
+          botPubkeyHex,
+          installAllowed: this.deps.custodyInstallAllowed?.() ?? false,
+          withBotSecretKey: (fn) => this.deps.withBotSecretKey(record, fn),
+        }).catch((error) => console.warn(`[workspace-e1] subscription=${record.subscriptionId} invite recovery failed: ${errorCode(error)}`));
+      }
+      if (observation.expectation.observed_mode !== "encrypted_active") return { status: "refused", reason: "encrypted_paused" };
       await this.installHolderLineageRolls(record, client, workspaceId, botPubkeyHex, state.active_epoch);
       if (this.deps.executorReady && !this.deps.executorReady()) return { status: "refused", reason: "e1_executor_unavailable" };
       return await this.drain(record, client, workspaceId, botPubkeyHex);

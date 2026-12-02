@@ -73,7 +73,7 @@ export interface OwnerSpaceRoutesContext {
   agentChatApiContext?: AgentChatApiContext;
   auditExecution?: (entry: ExecutionAuditEntry) => void;
   /** Encrypted-workspace custody control plane, reached here by the owner, an admin or a delegated controller. */
-  workspaceE1ControlPlane?: { handle(request: Request, url: URL, method: string, principal: { ownerNpub: string } | null): Promise<Response | null> };
+  workspaceE1ControlPlane?: { handle(request: Request, url: URL, method: string, principal: { ownerNpub: string; via: "owner" | "delegated" } | null): Promise<Response | null> };
 }
 
 function matchOwnerRoute(pathname: string): OwnerRouteMatch | null {
@@ -335,7 +335,9 @@ export async function handleOwnerSpaceApi(
     );
     if (!access) return delegationDenial(ctx, authContext, matched.ownerNpub, requiredScope);
     const rewrittenUrl = cloneUrlWithPath(url, `/api${matched.subpath}`);
-    return await ctx.workspaceE1ControlPlane.handle(createRewrittenRequest(request, rewrittenUrl), rewrittenUrl, method, { ownerNpub: matched.ownerNpub });
+    // Only the owner signing for themself is the trusted owner path; admins and delegates are "delegated".
+    const via = access.signerNpub === matched.ownerNpub && !access.delegation ? "owner" : "delegated";
+    return await ctx.workspaceE1ControlPlane.handle(createRewrittenRequest(request, rewrittenUrl), rewrittenUrl, method, { ownerNpub: matched.ownerNpub, via });
   }
 
   if (matched.subpath === "/sessions" || matched.subpath.startsWith("/sessions/")) {

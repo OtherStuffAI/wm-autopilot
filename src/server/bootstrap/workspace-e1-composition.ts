@@ -7,6 +7,9 @@ import { readE1PiModelConfig, resolveE1PiBinaries } from "../../agents/pi-e1/res
 import { E1ExecutorRegistry, RestrictedPiE1ModelRunner, sweepStaleE1PiAgentDirs } from "../../agent-chat/workspace-e1-executor";
 import { WorkspaceE1ExecutionStore } from "../../agent-chat/workspace-e1-execution-store";
 import { WorkspaceE1ExpectationStore } from "../../agent-chat/workspace-e1-expectation-store";
+import { WorkspaceE1PendingInviteStore } from "../../agent-chat/workspace-e1-pending-invite-store";
+import type { WorkspaceSubscriptionRecord } from "../../agent-chat/types";
+import type { E1TrustedSubscription } from "../../signing/workspace-e1-invite-acceptance";
 import type { E1TowerContext } from "../../agent-chat/workspace-e1-nstack-client";
 import { WorkspaceE1SubscriptionRuntime } from "../../agent-chat/workspace-e1-subscription-runtime";
 import { createWorkspaceE1ToolGateway } from "../../flightdeck-pg/workspace-e1-tool-gateway";
@@ -31,6 +34,7 @@ export const E1_RESTRICTED_HOST_ENV = "WINGMAN_E1_RESTRICTED_EXECUTOR_HOST";
 
 export interface WorkspaceE1Foundation {
   expectations: WorkspaceE1ExpectationStore;
+  pendingInvites: WorkspaceE1PendingInviteStore;
   executionStore: WorkspaceE1ExecutionStore;
   executors: E1ExecutorRegistry;
   protectedState: WorkspaceE1ProtectedStatePersistence;
@@ -45,6 +49,7 @@ export function createWorkspaceE1Foundation(dataDir: string): WorkspaceE1Foundat
   sweepStaleE1PiAgentDirs(executorRoot);
   return {
     expectations: new WorkspaceE1ExpectationStore(dbPath),
+    pendingInvites: new WorkspaceE1PendingInviteStore(dbPath),
     executionStore: new WorkspaceE1ExecutionStore(dbPath),
     executors: new E1ExecutorRegistry(),
     protectedState: createFileProtectedStatePersistence(join(dataDir, "workspace-e1-state")),
@@ -65,6 +70,8 @@ export function createWorkspaceE1Runtime(input: {
   getRuntimeContext: (subscriptionId: string) => E1TowerContext | null;
   /** Native ProcessManager sessions (never executors); resolved lazily because ProcessManager boots later. */
   listNativeSessions: () => SessionSnapshot[];
+  /** Existing Flight Deck subscription records (invite origin binding uses only these transports). */
+  listSubscriptions: () => WorkspaceSubscriptionRecord[];
   stopNativeSession: (sessionId: string) => Promise<unknown>;
   wingmanUrl: string;
   env?: Record<string, string | undefined>;
@@ -93,6 +100,14 @@ export function createWorkspaceE1Runtime(input: {
   };
   foundation.expectations.setFirstMarkListener(stopNativeSessionsForWorkspace);
 
+  const findTrustedSubscriptions = (query: { ownerNpub: string; botNpub: string; workspaceId: string }): E1TrustedSubscription[] =>
+    input.listSubscriptions()
+      .filter((record) => (record.lifecycleStatus ?? "active") === "active" && record.workspaceId === query.workspaceId
+        && record.botNpub === query.botNpub && record.managedByNpub === query.ownerNpub)
+      .flatMap((record) => {
+        const context = input.getRuntimeContext(record.subscriptionId);
+        return context ? [{ backendBaseUrl: record.backendBaseUrl, context }] : [];
+      });
   const controlPlane = new WorkspaceE1ControlPlane({
     custody: broker.workspaceE1Custody,
     expectations: foundation.expectations,
@@ -100,6 +115,7 @@ export function createWorkspaceE1Runtime(input: {
     keyVault: input.keyVault,
     onWorkspaceMarked: stopNativeSessionsForWorkspace,
     isolatedHostRefusal,
+    invites: { pendingInvites: foundation.pendingInvites, findTrustedSubscriptions },
   });
   const toolGateway = createWorkspaceE1ToolGateway({
     custody: broker.workspaceE1Custody,
@@ -112,6 +128,8 @@ export function createWorkspaceE1Runtime(input: {
     store: foundation.executionStore,
     custody: broker.workspaceE1Custody,
     withBotSecretKey: (subscription, fn) => withBotKey(subscription.botNpub, fn),
+    pendingInvites: foundation.pendingInvites,
+    custodyInstallAllowed: () => isolatedHostRefusal() === null,
     executorReady: () => {
       if (isolatedHostRefusal()) return false;
       try {

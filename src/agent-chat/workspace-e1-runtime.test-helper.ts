@@ -96,6 +96,10 @@ export interface NStackDoubleState {
   epochs: Event[];
   policyEvent: Event | null;
   grants: Event[];
+  anchors: Map<string, Event>;
+  proofs: Event[];
+  /** Accept the next RP but answer 503 (lost ack). */
+  dropNextProofAck: boolean;
 }
 
 const MESSAGE_WRITE_FIELDS = new Set(["e1", "expected_policy_generation", "expected_membership_revision", "thread_id", "create_thread"]);
@@ -105,6 +109,7 @@ export function startNStackDouble(initial: { policyEventId: string; members: str
     mode: "encrypted_active", policyGeneration: 1, policyEventId: initial.policyEventId, members: [...initial.members],
     stateFailure: null, instructions: [], revisions: new Map(), messages: [], receipts: new Map(), writes: [], requests: [],
     capabilities: ["flightdeck_pg_v1", "workspace_e1_v1"], pageLimit: 100, activeEpoch: 1, epochs: [], policyEvent: null, grants: [],
+    anchors: new Map(), proofs: [], dropNextProofAck: false,
   };
   const server = Bun.serve({
     port: 0,
@@ -125,6 +130,22 @@ export function startNStackDouble(initial: { policyEventId: string; members: str
       }
       if (req.method === "GET" && path === "/api/v4/flightdeck-pg/service") {
         return Response.json(state.capabilities ? { capabilities: state.capabilities } : { service: {} });
+      }
+      const anchorMatch = path.match(new RegExp(`^${base}/encryption/invite-anchors/([0-9a-f]{64})$`));
+      if (req.method === "GET" && anchorMatch) {
+        const anchor = state.members.includes(BOT_PK) ? state.anchors.get(anchorMatch[1]!) : undefined;
+        return anchor ? Response.json({ anchor_event: anchor }) : Response.json({ error: "invite anchor not found", code: "invite_anchor_not_found" }, { status: 404 });
+      }
+      if (req.method === "POST" && path === `${base}/encryption/recipient-proofs`) {
+        if (!state.members.includes(BOT_PK)) return Response.json({ error: "not a member", code: "recipient_not_workspace_member" }, { status: 403 });
+        const proof = (await req.json() as { proof_event: Event }).proof_event;
+        const replayed = state.proofs.some((existing) => existing.id === proof.id);
+        if (!replayed) state.proofs.push(proof);
+        if (state.dropNextProofAck) {
+          state.dropNextProofAck = false;
+          return Response.json({ error: "upstream timeout" }, { status: 503 });
+        }
+        return Response.json({ proof_event: proof, created: !replayed, replayed }, { status: replayed ? 200 : 201 });
       }
       if (req.method === "GET" && path === `${base}/encryption/grants`) {
         return Response.json({ grants: state.grants });

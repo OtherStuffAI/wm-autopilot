@@ -147,6 +147,18 @@ export class WorkspaceE1NStackClient implements WorkspaceE1DispatchTransport, Wo
     return { epochs: Array.isArray(json?.epochs) ? json.epochs : [], policyEvent: json?.policy_event ?? null };
   }
 
+  /** Invite anchor visible to this bot (requires live membership; NStack returns 404 otherwise). */
+  async getInviteAnchor(workspaceId: string, anchorEventId: string): Promise<Event> {
+    const { json } = await this.request("GET", `${BASE}/workspaces/${enc(workspaceId)}/encryption/invite-anchors/${enc(anchorEventId)}`);
+    if (!json?.anchor_event?.id) throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, "Invite anchor response has no event", 422);
+    return json.anchor_event as Event;
+  }
+
+  /** Posts an exact signed recipient proof; NStack replays an identical event idempotently. */
+  async postRecipientProof(workspaceId: string, proofEvent: Event): Promise<void> {
+    await this.request("POST", `${BASE}/workspaces/${enc(workspaceId)}/encryption/recipient-proofs`, { body: { proof_event: proofEvent } });
+  }
+
   /** Key grants addressed to this bot (`role=recipient`). */
   async listRecipientGrants(workspaceId: string): Promise<Event[]> {
     const { json } = await this.request("GET", `${BASE}/workspaces/${enc(workspaceId)}/encryption/grants`, { query: { role: "recipient" } });

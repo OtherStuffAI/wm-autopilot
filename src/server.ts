@@ -1,4 +1,5 @@
 import { createAppDataBindingAuthorizer } from "./signing/app-data-binding";
+import { restrictedHostRouteRefusal } from "./server/e1-restricted-host-routes";
 import { createWorkspaceE1Foundation, createWorkspaceE1Runtime } from "./server/bootstrap/workspace-e1-composition";
 import { gateMcpCaller } from "./server/mcp-caller-gate";
 import { sessionRecord } from "./sessions/session-record";
@@ -909,6 +910,7 @@ const workspaceE1Runtime = createWorkspaceE1Runtime({
     return context ? { ...context, subscriptionId } : null;
   },
   listNativeSessions: () => manager?.listSessions() ?? [],
+  listSubscriptions: () => workspaceSubscriptionStore.listAll(),
   stopNativeSession: (sessionId) => manager.stopSession(sessionId),
   wingmanUrl: `http://127.0.0.1:${config.port}`,
 });
@@ -3317,6 +3319,9 @@ const server = Bun.serve<WingmanWebSocketData>({
         return profileMediaResponse;
       }
 
+      const restrictedHostRefusal = restrictedHostRouteRefusal(url.pathname, workspaceE1Runtime.restrictedHost);
+      if (restrictedHostRefusal) return restrictedHostRefusal;
+
       const terminalUpgradeResponse = await handleTerminalWebSocketUpgrade(
         request,
         url,
@@ -3482,7 +3487,8 @@ console.log(
 );
 
 // Hosted app recovery must never hold the Autopilot HTTP listener behind it.
-void bootstrapHostedApps(appRegistry, appProcessManager);
+// A restricted encrypted-executor host never starts managed app processes.
+if (!workspaceE1Runtime.restrictedHost) void bootstrapHostedApps(appRegistry, appProcessManager);
 
 // Start scheduler engine (loads enabled jobs from DB)
 schedulerEngine.start();

@@ -473,7 +473,7 @@ describe("owner-space encrypted-workspace control plane", () => {
     npub: delegate, actorNpub: delegate, signerNpub: delegate, subjectNpub: delegate, targetOwnerNpub: delegate,
     session: null, authMethod: "nip98", capabilitySessionId: "delegated-controller-session",
   };
-  function controlContext(scopes: string[] | null, calls: Array<{ path: string; ownerNpub: string | null }>): OwnerSpaceRoutesContext {
+  function controlContext(scopes: string[] | null, calls: Array<{ path: string; ownerNpub: string | null; via?: string | null }>): OwnerSpaceRoutesContext {
     return {
       workspaceDelegationStore: {
         findActiveDelegation: (candidateOwner: string, candidateDelegate: string, scope?: string) => {
@@ -484,8 +484,8 @@ describe("owner-space encrypted-workspace control plane", () => {
         },
       } as OwnerSpaceRoutesContext["workspaceDelegationStore"],
       workspaceE1ControlPlane: {
-        handle: async (_request: Request, url: URL, _method: string, principal: { ownerNpub: string } | null) => {
-          calls.push({ path: url.pathname, ownerNpub: principal?.ownerNpub ?? null });
+        handle: async (_request: Request, url: URL, _method: string, principal: { ownerNpub: string; via: "owner" | "delegated" } | null) => {
+          calls.push({ path: url.pathname, ownerNpub: principal?.ownerNpub ?? null, via: principal?.via ?? null });
           return Response.json({ ok: true });
         },
       },
@@ -496,15 +496,16 @@ describe("owner-space encrypted-workspace control plane", () => {
   });
 
   test("a broker-signed delegated controller with sessions:manage reaches the control plane as the owner", async () => {
-    const calls: Array<{ path: string; ownerNpub: string | null }> = [];
+    const calls: Array<{ path: string; ownerNpub: string | null; via?: string | null }> = [];
     const req = request();
     const res = await handleOwnerSpaceApi(req, new URL(req.url), "POST", controllerAuth, controlContext([DelegationScopes.SessionsManage], calls));
     expect(res?.status).toBe(200);
-    expect(calls).toEqual([{ path: "/api/workspace-encryption/control/install-grant", ownerNpub: owner }]);
+    // A delegate is never the trusted owner path: it may only use invite acceptance and stored pins.
+    expect(calls).toEqual([{ path: "/api/workspace-encryption/control/install-grant", ownerNpub: owner, via: "delegated" }]);
   });
 
   test("a delegate without sessions:manage is denied before the control plane runs", async () => {
-    const calls: Array<{ path: string; ownerNpub: string | null }> = [];
+    const calls: Array<{ path: string; ownerNpub: string | null; via?: string | null }> = [];
     const req = request();
     const res = await handleOwnerSpaceApi(req, new URL(req.url), "POST", controllerAuth, controlContext([DelegationScopes.SessionsRead], calls));
     expect(res?.status).toBe(403);

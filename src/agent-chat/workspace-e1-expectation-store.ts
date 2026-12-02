@@ -121,6 +121,14 @@ export class WorkspaceE1ExpectationStore {
     return id.length > 0 && this.get(id) !== null;
   }
 
+  /**
+   * Marks a workspace expected-encrypted before any invite network step (contract obligation 1):
+   * conservatively paused with floor 0 until the keyring verifies real pins. Never downgrades.
+   */
+  markExpectedEncrypted(workspaceUuid: string): E1WorkspaceExpectation {
+    return this.get(workspaceUuid) ?? this.upsert(this.blank(workspaceUuid, "encrypted_paused"), null);
+  }
+
   /** Cryptographic restore floor: the highest locally verified policy generation (0 if none). */
   verifiedFloor(workspaceUuid: string): number {
     return this.get(workspaceUuid)?.verified_policy_generation ?? 0;
