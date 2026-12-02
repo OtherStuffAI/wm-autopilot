@@ -13,7 +13,7 @@ import { WorkspaceE1ControlPlane } from "../signing/workspace-e1-control-plane";
 import { createWingmanMcpApiHandler } from "../mcp/wingman-api";
 import { gateMcpCaller } from "../server/mcp-caller-gate";
 import { handleWingmanMcpRoute } from "../server/wingman-mcp-route";
-import { createWorkspaceE1ToolGateway } from "../flightdeck-pg/workspace-e1-tool-gateway";
+import { createWorkspaceE1ToolGateway, digestRecordEventIds, type E1ToolAuditEntry } from "../flightdeck-pg/workspace-e1-tool-gateway";
 import { E1ExecutorRegistry, RestrictedPiE1ModelRunner } from "./workspace-e1-executor";
 import { WorkspaceE1ExecutionStore } from "./workspace-e1-execution-store";
 import { WorkspaceE1ExpectationStore } from "./workspace-e1-expectation-store";
@@ -130,7 +130,11 @@ async function buildRuntime(opts: BuildOptions) {
   } as any;
   const towerContext: E1TowerContext = { backendBaseUrl: nstack.url, appNpub: OWNER_NPUB, botIdentity: { botNpub: BOT_NPUB, botPubkeyHex: BOT_PK, botSecret: new Uint8Array(BOT_SK) } as any };
 
-  const toolGateway = createWorkspaceE1ToolGateway({ custody: broker.workspaceE1Custody, isRegisteredExecutor: (id) => executors.has(id), getSession: (id) => executors.get(id), getRuntimeContext: () => towerContext });
+  const toolAudits: E1ToolAuditEntry[] = [];
+  const toolGateway = createWorkspaceE1ToolGateway({
+    custody: broker.workspaceE1Custody, isRegisteredExecutor: (id) => executors.has(id), getSession: (id) => executors.get(id),
+    getRuntimeContext: () => towerContext, audit: (entry) => toolAudits.push(entry),
+  });
   const mcpHandler = createWingmanMcpApiHandler({
     getSession: (id: string) => executors.get(id) ?? native.get(id) ?? null,
     listSessions: () => [],
@@ -170,7 +174,7 @@ async function buildRuntime(opts: BuildOptions) {
       timeoutMs: 40_000,
     }),
   });
-  return { owner, nstack, broker, controlPlane, expectations, store, executors, runtime, record, towerContext, botRecord, autopilotUrl, nowSeconds, pendingInvites };
+  return { owner, nstack, broker, controlPlane, expectations, store, executors, runtime, record, towerContext, botRecord, autopilotUrl, nowSeconds, pendingInvites, toolAudits };
 }
 
 function scanDir(dir: string): string {
@@ -217,6 +221,18 @@ describe.skipIf(!pinnedPiAvailable())("E1 runtime: subscription poll -> restrict
     const reply = decodeMessagePayload(decrypted.plaintext);
     expect(reply.body).toBe(REPLY);
     expect(reply.mentions).toEqual([]);
+
+    // Opaque tool evidence: one real thread_read, record count and digest over signed revision ids only.
+    expect(rt.toolAudits).toEqual([{
+      sessionId: expect.stringMatching(/^e1-exec-/),
+      execution_id: rt.store.getClaim(WS_ID, message.instructionUuid)!.execution_id,
+      instruction_uuid: message.instructionUuid,
+      action: "thread_read", status: 200, record_count: 1,
+      records_digest: digestRecordEventIds([message.mEvent.id]),
+    }]);
+    // Canonical encoding: sha256 over the sorted lowercase hex ids joined by "\n".
+    expect(digestRecordEventIds(["b".repeat(64), "a".repeat(64)])).toBe(new Bun.CryptoHasher("sha256").update(`${"a".repeat(64)}\n${"b".repeat(64)}`).digest("hex"));
+    expect(JSON.stringify(rt.toolAudits)).not.toContain(CANARY);
 
     // Ephemeral executor is gone; second poll neither re-runs the model nor writes again.
     expect(rt.executors.listStatus()).toEqual([]);
@@ -630,13 +646,52 @@ describe("E1 out-of-band invite acceptance (wm-e1-invite v1)", () => {
     expect(await controlCall(rt, "install-grant", { workspaceId: WS_ID, grantEvent: {} })).toMatchObject({ status: 409, body: { code: "invite_pin_required" } });
     expect(await controlCall(rt, "install-grant", { workspaceId: WS_ID, grantEvent: {}, trust: { kind: "invite" } })).toMatchObject({ status: 409, body: { code: "invite_pin_required" } });
     expect(await controlCall(rt, "sign-recipient-proof", { workspaceId: WS_ID, anchorEvent: rt.owner.invite.anchorEvent })).toMatchObject({ status: 403, body: { code: "owner_only" } });
-    // Delegated install with the stored pin works once the invite is accepted.
+    // Delegated install with the stored pin works once the invite is accepted; body trust is still refused.
     await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) });
     await issueGrant(rt);
+    expect(await controlCall(rt, "install-grant", {
+      workspaceId: WS_ID, grantEvent: rt.nstack.state.grants[0], epochEvents: [rt.owner.init.epochEvent], policyEvent: rt.owner.init.policyEvent,
+      trust: { kind: "invite", pin: { inviter_pubkey: OWNER_PK, anchor_event_id: rt.owner.invite.anchorEvent.id }, anchorEvent: rt.owner.invite.anchorEvent, recipientProofEvent: rt.nstack.state.proofs[0] },
+    })).toMatchObject({ status: 409, body: { code: "invite_pin_required" } });
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual([]);
     const installed = await controlCall(rt, "install-grant", {
       workspaceId: WS_ID, grantEvent: rt.nstack.state.grants[0], epochEvents: [rt.owner.init.epochEvent], policyEvent: rt.owner.init.policyEvent,
     });
     expect(installed.status).toBe(200);
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual(["1"]);
+  }, 30_000);
+
+  test("recovery is owner-bound and host-gated: wrong managedBy never reposts; host OFF after restart never installs", async () => {
+    const { rt, dataDir } = await fresh();
+    publish(rt);
+    rt.nstack.state.dropNextProofAck = true;
+    await controlCall(rt, "accept-invite", { inviteToken: tokenFor(rt) });
+    const proofPosts = () => rt.nstack.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/recipient-proofs")).length;
+    expect(proofPosts()).toBe(1);
+
+    const reopened = new WorkspaceE1PendingInviteStore(join(dataDir, "workspace-e1.db"));
+    cleanups.push(() => reopened.close());
+    let installAllowed = false;
+    const restartedRuntime = new WorkspaceE1SubscriptionRuntime({
+      expectations: new WorkspaceE1ExpectationStore(join(dataDir, "workspace-e1.db")), store: rt.store, custody: rt.broker.workspaceE1Custody,
+      pendingInvites: reopened, custodyInstallAllowed: () => installAllowed,
+      withBotSecretKey: async (_s, fn) => await fn(new Uint8Array(BOT_SK)), createModelRunner: () => stubRunner(),
+    });
+    // L2: another owner's subscription for the same bot/workspace does not touch this owner's invite.
+    await restartedRuntime.poll({ ...rt.record, subscriptionId: "sub-other", managedByNpub: "npub1someoneelse" }, rt.towerContext);
+    expect(proofPosts()).toBe(1);
+    expect(reopened.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("rp_pending");
+
+    // The accepting owner's subscription reposts; with the host gate OFF nothing is installed.
+    await restartedRuntime.poll(rt.record, rt.towerContext);
+    expect(proofPosts()).toBe(2);
+    await issueGrant(rt);
+    await restartedRuntime.poll(rt.record, rt.towerContext);
+    expect(reopened.get(WS_ID, BOT_PK, rt.owner.invite.anchorEvent.id)!.state).toBe("rp_accepted");
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual([]);
+
+    installAllowed = true;
+    await restartedRuntime.poll(rt.record, rt.towerContext);
     expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual(["1"]);
   }, 30_000);
 

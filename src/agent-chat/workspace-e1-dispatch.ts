@@ -98,6 +98,9 @@ export interface WorkspaceE1ModelRunner {
     thread_uuid: string;
     author_pubkey: string;
     decoded: DecodedE1Payload;
+    /** Opaque claim binding (no content) so executor tool audits tie to the exact execution. */
+    instruction_uuid?: string;
+    execution_id?: string;
   }): Promise<{
     replyBody: string;
     mentions?: E1StructuredMention[];
@@ -316,6 +319,8 @@ export class WorkspaceE1Dispatcher {
       thread_uuid: instruction.thread_uuid,
       author_pubkey: writeManifest.author_pubkey,
       decoded: verifiedDecoded,
+      instruction_uuid: instruction.instruction_uuid,
+      execution_id: claim.execution_id,
     });
 
     // Mandatory post-inference / pre-effect authority AND lease recheck (§4.4.1 step 6 & 5.4)

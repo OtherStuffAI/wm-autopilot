@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import type { SessionSnapshot } from "../agents/process-manager";
+import { writeServerLog } from "../logging/server-logger";
 import { E1_EXECUTOR_ALLOWED_ACTIONS, E1_PI_TOOLS } from "../agents/pi-e1/e1-pi-tool-contract.ts";
 import { isE1ExecutorSession } from "../agent-chat/workspace-e1-executor";
 import { WorkspaceE1NStackClient, type E1TowerContext } from "../agent-chat/workspace-e1-nstack-client";
@@ -24,6 +26,32 @@ export interface WorkspaceE1ToolGatewayDeps {
   getSession: (sessionId: string) => SessionSnapshot | null;
   getRuntimeContext: (subscriptionId: string) => E1TowerContext | null;
   createClient?: (context: E1TowerContext) => WorkspaceE1NStackClient;
+  /** Opaque per-call tool audit sink (defaults to the server log). */
+  audit?: (entry: E1ToolAuditEntry) => void;
+}
+
+/**
+ * Non-plaintext evidence that an executor tool call really happened: the action, outcome, how many
+ * encrypted records were read, and a digest over their signed revision (M) event ids, which a holder
+ * can recompute from NStack rows. No content, no content hash, no key material.
+ */
+export interface E1ToolAuditEntry {
+  sessionId: string;
+  /** Durable claim the executor turn belongs to (opaque ids, as stored in workspace-e1.db). */
+  execution_id: string | null;
+  instruction_uuid: string | null;
+  action: string;
+  status: number;
+  record_count: number;
+  records_digest: string | null;
+}
+
+/**
+ * Canonical records digest: lowercase-hex SHA-256 over the 64-char lowercase-hex signed M event ids,
+ * sorted lexicographically (ASCII), joined with "\n" (no trailing newline), UTF-8.
+ */
+export function digestRecordEventIds(eventIds: readonly string[]): string {
+  return createHash("sha256").update([...eventIds].sort().join("\n"), "utf8").digest("hex");
 }
 
 function refuse(status: number, code: string, error: string): Response {
@@ -60,15 +88,37 @@ export function createWorkspaceE1ToolGateway(deps: WorkspaceE1ToolGatewayDeps): 
         documentId: null,
       };
       const client = deps.createClient?.(context) ?? new WorkspaceE1NStackClient(context);
+      // Observe which signed revisions the read returned (ids only) for the audit digest.
+      const readEventIds: string[] = [];
+      const adapter = Object.create(client) as WorkspaceE1NStackClient;
+      adapter.listEncryptedMessages = async (input) => {
+        const result = await client.listEncryptedMessages(input);
+        for (const row of result.messages) {
+          const id = row.metadata?.e1?.m_event?.id;
+          if (typeof id === "string") readEventIds.push(id);
+        }
+        return result;
+      };
       const tools = new WorkspaceE1FlightDeckTools({
         custody: deps.custody,
-        adapter: client,
+        adapter,
         checkLiveAuthority: async ({ workspaceId, botPubkeyHex }) => {
           const state = await client.getEncryptionState(workspaceId);
           return state.mode === "encrypted_active" && state.current_member_pubkeys.includes(botPubkeyHex);
         },
       });
-      return await tools.handleAction(action, callBody, callCtx);
+      const response = await tools.handleAction(action, callBody, callCtx);
+      const audit = deps.audit ?? ((entry: E1ToolAuditEntry) => writeServerLog("INFO", "[workspace-e1-tool]", entry));
+      audit({
+        sessionId: ctx.sessionId,
+        execution_id: typeof metadata.e1ExecutionId === "string" ? metadata.e1ExecutionId : null,
+        instruction_uuid: typeof metadata.e1InstructionUuid === "string" ? metadata.e1InstructionUuid : null,
+        action,
+        status: response.status,
+        record_count: response.ok ? readEventIds.length : 0,
+        records_digest: response.ok && readEventIds.length > 0 ? digestRecordEventIds(readEventIds) : null,
+      });
+      return response;
     },
   };
 }

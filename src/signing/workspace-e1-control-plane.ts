@@ -115,7 +115,7 @@ export class WorkspaceE1ControlPlane {
     if (body.trust !== undefined || body.pinnedPolicyEventId !== undefined) {
       throw new E1InviteRefusal(409, "invite_pin_required", "Delegated installs use the stored invite pin; explicit trust is refused");
     }
-    const pin = this.deps.invites?.pendingInvites.listActive(workspaceId, bot.botPubkeyHex).find((row) => row.state === "rp_accepted");
+    const pin = this.deps.invites?.pendingInvites.listActive(workspaceId, bot.botPubkeyHex, bot.userNpub).find((row) => row.state === "rp_accepted");
     if (!pin) throw new E1InviteRefusal(409, "invite_pin_required", "No accepted invite pin for this bot and workspace");
     const result = await this.deps.keyVault.withKey(bot, async (secretKey) => await this.deps.custody.installWorkspaceGrant({
       botPubkeyHex: bot.botPubkeyHex,

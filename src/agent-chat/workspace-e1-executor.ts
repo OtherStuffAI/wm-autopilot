@@ -167,6 +167,8 @@ export class RestrictedPiE1ModelRunner implements WorkspaceE1ModelRunner {
         encryptedWorkspace: true,
         workspaceEncryptionMode: "encrypted_active",
         agentChatBotNpub: botNpub,
+        ...(input.instruction_uuid ? { e1InstructionUuid: input.instruction_uuid } : {}),
+        ...(input.execution_id ? { e1ExecutionId: input.execution_id } : {}),
         ...buildFlightDeckSessionMetadata(subscription, botNpub, {
           channelId: input.channel_uuid,
           threadId: input.thread_uuid || null,

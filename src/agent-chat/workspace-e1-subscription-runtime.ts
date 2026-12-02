@@ -148,6 +148,7 @@ export class WorkspaceE1SubscriptionRuntime {
           client,
           workspaceId,
           botPubkeyHex,
+          ownerNpub: record.managedByNpub ?? "",
           installAllowed: this.deps.custodyInstallAllowed?.() ?? false,
           withBotSecretKey: (fn) => this.deps.withBotSecretKey(record, fn),
         }).catch((error) => console.warn(`[workspace-e1] subscription=${record.subscriptionId} invite recovery failed: ${errorCode(error)}`));

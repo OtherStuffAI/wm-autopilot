@@ -83,7 +83,8 @@ from the Flight Deck web pilot with its test vector.
    nothing is posted.
 6. **Recovery.** A lost acknowledgement or a restart leaves the row `rp_pending`, and the
    subscription poll reposts the identical proof (NStack replays it). A definitive refusal is
-   terminal.
+   terminal. Rows are bound to the accepting owner: only that owner's subscription for the bot
+   recovers them, and the grant install additionally needs the restricted-host gate.
 7. **Grant.** Once the holder issues the grant, the poll fetches the bot's own grant and installs it
    with `invite` trust from the stored pin only. Delegates cannot pass free-form trust or sign raw
    proofs.
@@ -110,6 +111,19 @@ from the Flight Deck web pilot with its test vector.
   | `ENC_ISO_MODEL_KEY_FILE` | Optional per-run inference key; written only to the private `models.json` |
 
   Optional overrides: `WINGMAN_E1_PI_CLI`, `WINGMAN_E1_NODE`.
+
+## Tool audit evidence
+
+After each typed tool call from a restricted executor, the server log records one opaque line:
+
+`[workspace-e1-tool] {"sessionId":"e1-exec-…","execution_id":"…","instruction_uuid":"…","action":"thread_read","status":200,"record_count":N,"records_digest":"<sha256>"}`
+
+`execution_id` and `instruction_uuid` are the opaque ids of the durable claim in
+`workspace-e1.db`. `records_digest` is the lowercase-hex SHA-256 over the 64-character lowercase-hex
+signed revision (M) event ids the call read: sorted lexicographically, joined with `\n`, no trailing
+newline, UTF-8. A holder can recompute it from the NStack rows' `metadata.e1.m_event.id`. The line
+carries no content, no content hash and no key material. Calls refused before reaching the tool
+handler produce no line.
 
 ## Identity, control plane and host gate
 

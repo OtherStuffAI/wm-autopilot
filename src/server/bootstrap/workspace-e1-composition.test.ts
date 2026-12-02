@@ -125,3 +125,63 @@ describe("workspace E1 composition guards", () => {
     expect(existsSync(shared)).toBe(true);
   });
 });
+
+describe("composition invite subscription binding", () => {
+  // Vendored wm-e1-invite vector: origin https://tower.example, workspace 0f8e4c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b.
+  const vector = JSON.parse(require("node:fs").readFileSync(join(import.meta.dir, "../../signing/__fixtures__/e1-invite-token-v1.json"), "utf8"));
+  const OWNER = "npub1owner";
+  const BOT = "npub1bot";
+  const VECTOR_WS = vector.token.workspace_id as string;
+  const record = (id: string, managedByNpub: string) => ({
+    subscriptionId: id, workspaceId: VECTOR_WS, botNpub: BOT, managedByNpub, backendBaseUrl: "https://tower.example",
+    lifecycleStatus: "active", sourceAppNpub: OWNER,
+  }) as any;
+
+  function inviteSetup(subscriptions: any[]) {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-composition-invite-"));
+    dirs.push(dataDir);
+    const foundation = createWorkspaceE1Foundation(dataDir);
+    const botRecord = { id: "k", userNpub: OWNER, botNpub: BOT, botPubkeyHex: "b".repeat(64) } as any;
+    const broker = new CapabilityBroker({
+      getSession: () => null,
+      botKeyStore: { getActiveKeyForUser: () => botRecord, getActiveKeyForBotNpub: () => botRecord },
+      keyVault: { withKey: async () => { throw new Error("must not sign before subscription binding"); } },
+      workspaceE1ProtectedState: foundation.protectedState,
+    } as any);
+    const runtime = createWorkspaceE1Runtime({
+      foundation, broker,
+      botKeyStore: { getActiveKeyForBotNpub: () => botRecord },
+      keyVault: { withKey: async () => { throw new Error("must not sign before subscription binding"); } },
+      getSession: () => null,
+      getRuntimeContext: () => ({ backendBaseUrl: "https://tower.example", appNpub: OWNER, botIdentity: {} as any }),
+      listNativeSessions: () => [],
+      listSubscriptions: () => subscriptions,
+      stopNativeSession: async () => {},
+      wingmanUrl: "http://127.0.0.1:1",
+      env: { WINGMAN_E1_RESTRICTED_EXECUTOR_HOST: "1" },
+    });
+    return { foundation, runtime };
+  }
+  const accept = async (runtime: ReturnType<typeof inviteSetup>["runtime"]) => {
+    const url = new URL("http://127.0.0.1/api/workspace-encryption/control/accept-invite");
+    const res = await runtime.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: BOT, inviteToken: vector.encoded }) }), url, "POST", { ownerNpub: OWNER, via: "delegated" });
+    return ((await res!.json()) as any).code;
+  };
+
+  test("a subscription managed by another owner is never used", async () => {
+    const { foundation, runtime } = inviteSetup([record("sub-foreign", "npub1someoneelse")]);
+    expect(await accept(runtime)).toBe("invite_subscription_not_found");
+    expect(foundation.expectations.isEncryptedExpected(VECTOR_WS)).toBe(false);
+  });
+
+  test("more than one matching subscription is refused as ambiguous", async () => {
+    const { foundation, runtime } = inviteSetup([record("sub-a", OWNER), record("sub-b", OWNER)]);
+    expect(await accept(runtime)).toBe("invite_subscription_ambiguous");
+    expect(foundation.expectations.isEncryptedExpected(VECTOR_WS)).toBe(false);
+  });
+
+  test("inactive subscriptions do not count", async () => {
+    const { runtime } = inviteSetup([{ ...record("sub-old", OWNER), lifecycleStatus: "retired" }]);
+    expect(await accept(runtime)).toBe("invite_subscription_not_found");
+  });
+});

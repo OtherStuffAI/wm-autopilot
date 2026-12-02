@@ -110,6 +110,7 @@ export async function acceptE1Invite(deps: E1InviteAcceptanceDeps, input: { owne
     const inserted = deps.pendingInvites.insertPending({
       workspace_uuid: workspaceId,
       bot_pubkey: botPubkeyHex,
+      owner_npub: input.owner,
       anchor_event_id: token.anchorEventId,
       inviter_pubkey: token.inviterPubkey,
       epoch_manifest_digest: token.epochManifestDigest,
@@ -169,10 +170,12 @@ export async function recoverPendingInvites(input: {
   client: WorkspaceE1NStackClient;
   workspaceId: string;
   botPubkeyHex: string;
+  /** Owner of the polling subscription; only that owner's accepted invites are recovered (L2). */
+  ownerNpub: string;
   installAllowed: boolean;
   withBotSecretKey: <T>(fn: (secretKey: Uint8Array) => Promise<T>) => Promise<T>;
 }): Promise<void> {
-  for (const row of input.pendingInvites.listActive(input.workspaceId, input.botPubkeyHex)) {
+  for (const row of input.pendingInvites.listActive(input.workspaceId, input.botPubkeyHex, input.ownerNpub)) {
     let state = row.state;
     if (state === "rp_pending") state = await postStoredRecipientProof(input.pendingInvites, input.client, row);
     if (state !== "rp_accepted" || !input.installAllowed) continue;
