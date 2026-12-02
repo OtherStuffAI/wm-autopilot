@@ -52,13 +52,13 @@ export async function createOwnerWorkspace(nowSeconds: number) {
   return { ownerRing, init, invite };
 }
 
-export async function createOwnerMentionMessage(ownerRing: E1WorkspaceKeyring, body: string, nowSeconds: number) {
+export async function createOwnerMentionMessage(ownerRing: E1WorkspaceKeyring, body: string, nowSeconds: number, threadUuid = "") {
   const recordUuid = randomUuidV4();
   const revisionWriteUuid = randomUuidV4();
   const enc = await ownerRing.encryptWithActiveEpoch({
     workspace_uuid: WS_ID, app_namespace: "flightdeck", family: "message", record_uuid: recordUuid,
-    revision_write_uuid: revisionWriteUuid, purpose: "record", channel_uuid: CHAN_ID, thread_uuid: "",
-    scope_uuid: SCOPE_ID, parent_family: "", parent_record_uuid: "", thread_mode: "none",
+    revision_write_uuid: revisionWriteUuid, purpose: "record", channel_uuid: CHAN_ID, thread_uuid: threadUuid,
+    scope_uuid: SCOPE_ID, parent_family: "", parent_record_uuid: "", thread_mode: threadUuid ? "reply" : "none",
     plaintext: encodeMessagePayload({ body, mentions: [{ type: "agent", npub: BOT_NPUB, label: "PilotBot" }], thread_title: "", metadata: {} }),
   });
   const mEvent = signE1Event("nstack-write-v1", buildWriteManifestJ({
@@ -68,8 +68,8 @@ export async function createOwnerMentionMessage(ownerRing: E1WorkspaceKeyring, b
   const instructionUuid = randomUuidV4();
   const iEvent = signE1Event("nstack-instruction-v2", buildInstructionManifestJ({
     workspace_uuid: WS_ID, app_namespace: "flightdeck", family: "message", record_uuid: recordUuid,
-    revision_write_uuid: revisionWriteUuid, channel_uuid: CHAN_ID, thread_uuid: "", scope_uuid: SCOPE_ID,
-    parent_family: "", parent_record_uuid: "", thread_mode: "none", author_pubkey: OWNER_PK,
+    revision_write_uuid: revisionWriteUuid, channel_uuid: CHAN_ID, thread_uuid: threadUuid, scope_uuid: SCOPE_ID,
+    parent_family: "", parent_record_uuid: "", thread_mode: threadUuid ? "reply" : "none", author_pubkey: OWNER_PK,
     recipients: canonicalizeInstructionRecipients([["agent", BOT_PK, "explicit_mention", ""]]),
     instruction_uuid: instructionUuid, operation_uuid: randomUuidV4(), policy_generation: enc.header.policy_generation,
     epoch: enc.header.epoch, key_id: enc.header.key_id, content_digest: enc.contentDigest, m_event_id: mEvent.id,

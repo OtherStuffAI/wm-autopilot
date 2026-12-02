@@ -248,6 +248,45 @@ describe.skipIf(!pinnedPiAvailable())("E1 runtime: subscription poll -> restrict
     expect(bytes).not.toContain(bytesToHex(BOT_SK));
   }, 60_000);
 
+  test("thread_read enforces the signed bound thread: an injected same-channel row from another thread fails closed", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-thread-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const model = startModelDouble();
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir });
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Top-level ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, message);
+    // A validly signed message in the SAME channel but another thread, returned by an untrusted server
+    // in the channel-level listing.
+    const OTHER_CANARY = "OTHER-THREAD-CANARY-zeta";
+    const other = await createOwnerMentionMessage(rt.owner.ownerRing, `Elsewhere ${OTHER_CANARY}`, rt.nowSeconds, "dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+    rt.nstack.state.messages.push({ id: other.recordUuid, workspace_id: WS_ID, channel_id: message.enc.header.channel_uuid, thread_id: null,
+      metadata: { e1: { v: 1, family: "message", m_event: other.mEvent, container_b64url: other.containerB64 } } });
+
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ status: "encrypted", dispatched: 1 });
+    expect(JSON.stringify(model.requests)).not.toContain(OTHER_CANARY);
+    // Non-OK call: audited with status, but zero records and no digest.
+    expect(rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 422, record_count: 0, records_digest: null })]);
+    expect(JSON.stringify(rt.toolAudits)).not.toContain(OTHER_CANARY);
+  }, 60_000);
+
+  test("thread_read bound to a thread rejects an injected top-level row from the same channel", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-thread-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const model = startModelDouble();
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir });
+    const THREAD = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `In thread @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds, THREAD);
+    admitOwnerMessage(rt.nstack.state, message);
+    const TOP_CANARY = "TOP-LEVEL-CANARY-eta";
+    const top = await createOwnerMentionMessage(rt.owner.ownerRing, `Top ${TOP_CANARY}`, rt.nowSeconds);
+    rt.nstack.state.messages.push({ id: top.recordUuid, workspace_id: WS_ID, channel_id: message.enc.header.channel_uuid, thread_id: THREAD,
+      metadata: { e1: { v: 1, family: "message", m_event: top.mEvent, container_b64url: top.containerB64 } } });
+
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ status: "encrypted", dispatched: 1 });
+    expect(JSON.stringify(model.requests)).not.toContain(TOP_CANARY);
+    expect(rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 422, record_count: 0, records_digest: null })]);
+  }, 60_000);
+
   test("lock, restart without custody, standard downgrade and unknown state refuse with zero model calls or writes", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-neg-"));
     cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
@@ -694,6 +733,18 @@ describe("E1 out-of-band invite acceptance (wm-e1-invite v1)", () => {
     await restartedRuntime.poll(rt.record, rt.towerContext);
     expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual(["1"]);
   }, 30_000);
+
+  test("pending invites without an owner are never written or recovered (L2)", () => {
+    const store = new WorkspaceE1PendingInviteStore(":memory:");
+    cleanups.push(() => store.close());
+    const row = { workspace_uuid: WS_ID, bot_pubkey: BOT_PK, anchor_event_id: "a".repeat(64), inviter_pubkey: OWNER_PK,
+      epoch_manifest_digest: "b".repeat(64), key_commitment: "c", anchor_event: {} as any, rp_event: {} as any };
+    expect(() => store.insertPending({ ...row, owner_npub: "" })).toThrow();
+    expect(store.insertPending({ ...row, owner_npub: OWNER_NPUB })).toBe(true);
+    expect(store.listActive(WS_ID, BOT_PK, "")).toEqual([]);
+    expect(store.listActive(WS_ID, BOT_PK, "npub1someoneelse")).toEqual([]);
+    expect(store.listActive(WS_ID, BOT_PK, OWNER_NPUB)).toHaveLength(1);
+  });
 
   test("restricted host refuses terminal, apps and pipelines routes", () => {
     for (const path of ["/api/terminal/ws", "/api/terminal/pin", "/api/apps", "/api/apps/app-1/actions", "/api/pipelines/run", `/api/owners/${OWNER_NPUB}/apps`, `/api/owners/${OWNER_NPUB}/pipelines/x`]) {

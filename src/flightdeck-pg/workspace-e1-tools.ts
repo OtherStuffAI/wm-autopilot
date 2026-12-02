@@ -303,6 +303,11 @@ export class WorkspaceE1FlightDeckTools implements WorkspaceE1FlightDeckToolHand
       if (manifest.header.workspace_uuid !== ctx.workspaceId || manifest.header.channel_uuid !== channelId || manifest.header.record_uuid !== row.id) {
         throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Encrypted message ${row.id} manifest context mismatch`, 422);
       }
+      // The bound thread is scope, not a server query hint: every row's SIGNED thread must equal it
+      // (top-level only when unthreaded). Any other row fails the whole read before decryption.
+      if (manifest.header.thread_uuid !== (threadId ?? "")) {
+        throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Encrypted message ${row.id} is outside the bound thread`, 422);
+      }
       const dec = await this.deps.custody.decryptContent({
         botPubkeyHex: ctx.botPubkeyHex,
         sessionId: ctx.sessionId,

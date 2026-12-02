@@ -98,6 +98,8 @@ from the Flight Deck web pilot with its test vector.
   --no-prompt-templates --no-context-files --no-approve --offline`, plus `-e` for the reviewed
   extension and `--tools` listing exactly its tools.
 - **Tools:** `flightdeck_thread_read` only, bound to the originating channel and thread.
+  - The server's thread filter is untrusted: every returned row's signed `thread_uuid` must equal the
+    bound thread (empty when top-level). Any other row fails the whole read before decryption.
   - Document and task reads are withheld until NStack offers a contract to check the instruction
     author's live read ACL. The bot must not read as a deputy for the author.
   - Only sessions held in the in-memory executor registry reach encrypted tools. Native sessions are
@@ -123,7 +125,7 @@ After each typed tool call from a restricted executor, the server log records on
 signed revision (M) event ids the call read: sorted lexicographically, joined with `\n`, no trailing
 newline, UTF-8. A holder can recompute it from the NStack rows' `metadata.e1.m_event.id`. The line
 carries no content, no content hash and no key material. Calls refused before reaching the tool
-handler produce no line.
+handler produce no line. A failed call is logged with its status, `record_count` 0 and a null digest.
 
 ## Identity, control plane and host gate
 
