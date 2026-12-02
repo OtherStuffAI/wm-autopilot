@@ -8,6 +8,7 @@ import type { BotKeyRecord } from "../identity/bot-key-store";
 import type { BrokerKeyVaultBackend } from "./broker-key-vault";
 import { nip44Decrypt, nip44Encrypt } from "../nostr/nip44-crypto";
 import { matchesExactNostrTags, normalizeNostrKindRules, type NostrKindConstraint } from "./nostr-kind-policy";
+import { E1_RESERVED_NOSTR_KINDS, reservedEventError, reservedNip44PlaintextError } from "./reserved-event-policy";
 
 export const APPLICATION_METHODS = ["get_public_key", "sign_event", "nip44_encrypt", "nip44_decrypt"] as const;
 export type ApplicationMethod = typeof APPLICATION_METHODS[number];
@@ -69,7 +70,7 @@ export class ApplicationSigner {
       || (policy.allowAnyPeer !== undefined && typeof policy.allowAnyPeer !== "boolean")
       || !Array.isArray(policy.peers) || policy.peers.length > 16 || policy.peers.some(p => !hexKey(p))) throw new SignerError("invalid_policy");
     const kinds = policy.kindRules?.map(r => r.kind) ?? [];
-    if (kinds.some(kind => !Number.isInteger(kind) || kind < 0 || kind > 65535)
+    if (kinds.some(kind => !Number.isInteger(kind) || kind < 0 || kind > 65535 || E1_RESERVED_NOSTR_KINDS.has(kind))
       || kinds.includes(445) || kinds.includes(27235) || kinds.length > 16 || new Set(kinds).size !== kinds.length) throw new SignerError("invalid_policy");
     const kindRules = normalizeNostrKindRules(policy.kindRules, kinds);
     const grant: ApplicationGrant = { id: randomUUID(), ownerNpub: actorNpub, botNpub, pubkey: expectedPubkey,
@@ -139,6 +140,7 @@ export class ApplicationSigner {
         || Buffer.byteLength(event.content) > rule.maxContentBytes || !Array.isArray(event.tags) || event.tags.length > rule.maxTags
         || !event.tags.every(t => Array.isArray(t) && t.every(v => typeof v === "string"))) throw new SignerError("invalid_event");
       const tags = event.tags;
+      if (reservedEventError(event.kind, event.content, tags)) throw new SignerError("kind_denied");
       if (tags.reduce((n, t) => n + t.reduce((m, v) => m + Buffer.byteLength(v), 0), 0) > rule.maxTagBytes
         || tags.some(t => !rule.allowedTagNames.includes(t[0] ?? ""))
         || rule.requiredTags?.some(([n, v]) => !tags.some(t => t[0] === n && t[1] === v))
@@ -156,7 +158,11 @@ export class ApplicationSigner {
     return await this.vault.withKey(record, key => {
       this.authorize(request.credential, request.method);
       if (request.method === "nip44_encrypt") return nip44Encrypt(text, key, peer);
-      if (request.method === "nip44_decrypt") return nip44Decrypt(text, key, peer);
+      if (request.method === "nip44_decrypt") {
+        const plaintext = nip44Decrypt(text, key, peer);
+        if (reservedNip44PlaintextError(plaintext)) throw new SignerError("payload_denied");
+        return plaintext;
+      }
       throw new SignerError("method_denied");
     });
   }

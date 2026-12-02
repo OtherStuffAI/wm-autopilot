@@ -72,6 +72,8 @@ export interface OwnerSpaceRoutesContext {
   ) => WappsApiContext;
   agentChatApiContext?: AgentChatApiContext;
   auditExecution?: (entry: ExecutionAuditEntry) => void;
+  /** Encrypted-workspace custody control plane, reached here by the owner, an admin or a delegated controller. */
+  workspaceE1ControlPlane?: { handle(request: Request, url: URL, method: string, principal: { ownerNpub: string } | null): Promise<Response | null> };
 }
 
 function matchOwnerRoute(pathname: string): OwnerRouteMatch | null {
@@ -315,6 +317,25 @@ export async function handleOwnerSpaceApi(
   const matched = matchOwnerRoute(url.pathname);
   if (!matched) {
     return null;
+  }
+
+  if (matched.subpath.startsWith("/workspace-encryption/control/")) {
+    if (!ctx.workspaceE1ControlPlane) return null;
+    // Same authority model as Agent Dispatch mutations: owner, instance admin, or an active delegation
+    // with sessions:manage (e.g. a broker-signed trusted controller session). The control plane then acts
+    // as the owner and only touches bots that owner manages. Restricted E1 executor capabilities cannot
+    // sign NIP-98 at all, and session capabilities never reach the custody routes directly.
+    const requiredScope = DelegationScopes.SessionsManage;
+    const access = resolveOwnerAccess(
+      authContext,
+      matched.ownerNpub,
+      ctx.workspaceDelegationStore.findActiveDelegation.bind(ctx.workspaceDelegationStore),
+      requiredScope,
+      ctx.isAdminNpub,
+    );
+    if (!access) return delegationDenial(ctx, authContext, matched.ownerNpub, requiredScope);
+    const rewrittenUrl = cloneUrlWithPath(url, `/api${matched.subpath}`);
+    return await ctx.workspaceE1ControlPlane.handle(createRewrittenRequest(request, rewrittenUrl), rewrittenUrl, method, { ownerNpub: matched.ownerNpub });
   }
 
   if (matched.subpath === "/sessions" || matched.subpath.startsWith("/sessions/")) {

@@ -1,4 +1,5 @@
 import { finalizeEvent } from "nostr-tools";
+import { reservedEventError } from "./reserved-event-policy";
 
 import type { SessionSnapshot } from "../agents/process-manager";
 import type { WingmanInstanceIdentity } from "../identity/wingman-instance-identity";
@@ -173,6 +174,11 @@ async function handleNostrEventSign(request: Request, ctx: SigningApiContext): P
   }
   if (!tags) {
     return jsonError("event.tags must be an array of string arrays", 400);
+  }
+
+  const reservedError = reservedEventError(kind, content, tags);
+  if (reservedError) {
+    return jsonError(reservedError, 403);
   }
 
   const identity = ctx.getInstanceIdentity();

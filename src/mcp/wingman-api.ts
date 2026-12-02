@@ -64,6 +64,13 @@ import {
 } from "../sessions/session-metadata";
 import { resolveSessionOwnerNpub } from "../sessions/session-ownership";
 import type { DocumentDirectStore } from "../agent-chat/document-direct-runtime";
+import type { WorkspaceE1BrokerCustody } from "../signing/workspace-e1-broker-ops";
+import type { WorkspaceE1FlightDeckToolHandler } from "../flightdeck-pg/workspace-e1-tools";
+import {
+  evaluateEncryptedFlightDeckAction,
+  evaluateEncryptedWingmanMcpRoute,
+  isEncryptedWorkspaceSession,
+} from "../signing/encrypted-session-policy";
 
 // ---------------------------------------------------------------------------
 // Dependencies
@@ -124,6 +131,12 @@ export interface WingmanMcpApiDependencies {
     appNpub: string;
     botIdentity: RuntimeBotIdentity;
   } | null;
+  workspaceE1Custody?: WorkspaceE1BrokerCustody;
+  workspaceE1Tools?: WorkspaceE1FlightDeckToolHandler;
+  /** Sticky encrypted expectation; never derived from in-memory custody (lock/restart must not downgrade). */
+  isWorkspaceE1Expected?: (workspaceId: string) => boolean;
+  /** True only for sessions held in the in-memory restricted executor registry. */
+  isE1ExecutorSession?: (sessionId: string) => boolean;
 }
 
 type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -206,6 +219,32 @@ export function createWingmanMcpApiHandler(deps: WingmanMcpApiDependencies) {
     // segments: ["api", "mcp", "wingman", ...]
 
     try {
+      // Enforce encrypted-session HTTP tool/persistence boundary before dispatching non-flightdeck routes.
+      if (url.pathname !== "/api/mcp/wingman/flightdeck") {
+        let callerSessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+        if (!callerSessionId && method !== "GET") {
+          const peeked = await request.clone().json().catch(() => null) as Record<string, unknown> | null;
+          if (peeked && typeof peeked.sessionId === "string") callerSessionId = peeked.sessionId.trim();
+        }
+        if (callerSessionId) {
+          const callerSession = deps.getSession(callerSessionId);
+          const encrypted = isEncryptedWorkspaceSession(
+            callerSession,
+            (wsId) => deps.isWorkspaceE1Expected?.(wsId) ?? false,
+          );
+          if (encrypted) {
+            const decision = evaluateEncryptedWingmanMcpRoute({
+              encryptedWorkspace: true,
+              processIsolated: deps.workspaceE1Custody?.processIsolated ?? false,
+              pathname: url.pathname,
+            });
+            if (!decision.allowed) {
+              return Response.json({ error: decision.reason, code: decision.code }, { status: decision.status });
+            }
+          }
+        }
+      }
+
       if (url.pathname === '/api/mcp/wingman/project-tool' && method === 'POST') {
         const body = await request.json() as {sessionId?:string;operation?:string;tool?:string;args?:JsonObject};
         const session = body.sessionId ? deps.getSession(body.sessionId) : null;
@@ -1379,8 +1418,12 @@ async function handleFlightDeckHelper(
   const resolved = resolveFlightDeckMcpContext(deps, sessionId);
   if (resolved instanceof Response) return resolved;
 
+  const hasEncryptedWorkspace = (wsId: string) => deps.isWorkspaceE1Expected?.(wsId) ?? false;
+  const isEncryptedSession = isEncryptedWorkspaceSession(resolved.session, hasEncryptedWorkspace)
+    || Boolean(resolved.workspaceId && hasEncryptedWorkspace(resolved.workspaceId));
+
   if (action === "context") {
-    const goalContext = await resolveOriginGoalContext(resolved);
+    const goalContext = isEncryptedSession ? undefined : await resolveOriginGoalContext(resolved);
     return jsonOk({
       ...(goalContext ? { goal_context: goalContext } : {}),
       ok: true,
@@ -1400,7 +1443,7 @@ async function handleFlightDeckHelper(
       chat: {
         channelId: resolveChannelId(resolved, body),
         threadId: resolveThreadId(resolved, body),
-        messageText: asString(resolved.chat.messageText),
+        messageText: isEncryptedSession ? null : asString(resolved.chat.messageText),
       },
       routing: resolved.routing,
       record: {
@@ -1413,11 +1456,59 @@ async function handleFlightDeckHelper(
       },
       // Delivery profile only: strict-inbox sessions use the normal signed tools and CLI.
       agentInbox: isInboxSession(resolved.subscriptionId) ? { mode: "inbox_required" } : null,
+      ...(isEncryptedSession
+        ? {
+            workspaceEncryption: {
+              encrypted: true,
+              custodyIsolation: deps.workspaceE1Custody?.custodyIsolation ?? {
+                processIsolated: false,
+                strongShellIsolationSupported: false,
+                genericShellBlocked: true,
+              },
+            },
+          }
+        : {}),
     });
   }
 
   const missing = requireFlightDeckPgContext(resolved);
   if (missing) return missing;
+
+  if (isEncryptedSession) {
+    // Native/non-registry sessions never reach encrypted decrypt/encrypt paths (B1).
+    if (!deps.isE1ExecutorSession?.(sessionId)) {
+      return Response.json({
+        error: "Encrypted workspaces are only served to restricted executor sessions",
+        code: "unsupported_crypto_capability",
+      }, { status: 409 });
+    }
+    const actionDecision = evaluateEncryptedFlightDeckAction({ encryptedWorkspace: true, action });
+    if (!actionDecision.allowed) {
+      return Response.json({ error: actionDecision.reason, code: actionDecision.code }, { status: actionDecision.status });
+    }
+    if (!deps.workspaceE1Tools) {
+      return Response.json(
+        {
+          error: "Encrypted Flight Deck tool handler is not configured; plaintext fallback is forbidden",
+          code: "unsupported_crypto_capability",
+        },
+        { status: 409 },
+      );
+    }
+    const botIdentity = resolved.botIdentity!;
+    // Unexpected failures are reported by code only; their messages may quote decrypted content (L3).
+    return await deps.workspaceE1Tools.handleAction(action, body, {
+      sessionId,
+      workspaceId: resolved.workspaceId!,
+      channelId: resolveChannelId(resolved, body),
+      threadId: resolveThreadId(resolved, body),
+      taskId: resolveTaskId(resolved, body),
+      documentId: resolveDocumentId(resolved, body),
+      scopeId: asString(resolved.workspace.scopeId) ?? asString(asObject(resolved.session.metadata).flightdeckScopeId),
+      botPubkeyHex: botIdentity.botPubkeyHex,
+      withBotSecretKey: async (fn) => await fn(botIdentity.botSecret),
+    }).catch(() => Response.json({ error: "Encrypted Flight Deck tool failed", code: "encrypted_tool_error" }, { status: 500 }));
+  }
   // Strict-inbox sessions use the same signed actions as every bot session: Tower authorizes each request by the bot's
   // own ACL. A write inside the location of the notification the session currently acts for carries that origin (work
   // receipt provenance, deliberate self-address signing); anything else is an ordinary bot write.

@@ -1,0 +1,475 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { bytesToHex, decodeBase64Url, verifyWriteManifestEvent } from "../crypto/workspace-e1.ts";
+import { decodeMessagePayload } from "../crypto/e1-private-payloads.ts";
+import { E1_PI_TOOL_NAMES } from "../agents/pi-e1/e1-pi-tool-contract.ts";
+import { resolveE1PiBinaries } from "../agents/pi-e1/restricted-pi-runtime.ts";
+import { CapabilityBroker } from "../signing/capability-broker";
+import { WorkspaceE1ControlPlane } from "../signing/workspace-e1-control-plane";
+import { createWingmanMcpApiHandler } from "../mcp/wingman-api";
+import { gateMcpCaller } from "../server/mcp-caller-gate";
+import { handleWingmanMcpRoute } from "../server/wingman-mcp-route";
+import { createWorkspaceE1ToolGateway } from "../flightdeck-pg/workspace-e1-tool-gateway";
+import { E1ExecutorRegistry, RestrictedPiE1ModelRunner } from "./workspace-e1-executor";
+import { WorkspaceE1ExecutionStore } from "./workspace-e1-execution-store";
+import { WorkspaceE1ExpectationStore } from "./workspace-e1-expectation-store";
+import { WorkspaceE1NStackClient, type E1TowerContext } from "./workspace-e1-nstack-client";
+import { WorkspaceE1SubscriptionRuntime } from "./workspace-e1-subscription-runtime";
+import type { WorkspaceE1ModelRunner } from "./workspace-e1-dispatch";
+import { createFileProtectedStatePersistence } from "../signing/workspace-e1-protected-state";
+import {
+  BOT_NPUB, BOT_PK, BOT_SK, CHAN_ID, OWNER_NPUB, OWNER_PK, WS_ID,
+  admitOwnerMessage, createOwnerMentionMessage, createOwnerWorkspace, startNStackDouble,
+} from "./workspace-e1-runtime.test-helper";
+
+/**
+ * Actual runtime wiring for encrypted dispatch: subscription runtime poll -> NStack client ->
+ * custody verification -> ephemeral restricted Pi (real pi-acp + launcher + Pi 0.83) -> extension ->
+ * real `/api/mcp/wingman/flightdeck` route (caller gate, capability proof, MCP handler, tool gateway)
+ * -> encrypted reply. NStack and the model endpoint are in-test HTTP doubles.
+ */
+
+const PI_ACP_CLI = fileURLToPath(new URL("../../node_modules/.bin/pi-acp", import.meta.url));
+const CANARY = "PLAINTEXT-CANARY-alpha-99";
+const REPLY = "ENCRYPTED-REPLY-OK";
+
+function pinnedPiAvailable(): boolean {
+  try { resolveE1PiBinaries(process.env); return true; } catch { return false; }
+}
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+function startModelDouble(onRequest?: (count: number) => void) {
+  const requests: any[] = [];
+  const sse = (chunks: unknown[]) => new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  const base = { id: "x", object: "chat.completion.chunk", created: 0, model: "probe" };
+  const server = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (!url.pathname.endsWith("/chat/completions")) return Response.json({ data: [{ id: "probe" }] });
+      requests.push(await req.json());
+      onRequest?.(requests.length);
+      if (requests.length === 1) {
+        return sse([{ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "flightdeck_thread_read", arguments: "{\"limit\":10}" } }] }, finish_reason: null }] },
+          { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }]);
+      }
+      return sse([{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: REPLY }, finish_reason: "stop" }] }]);
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { requests, url: `http://127.0.0.1:${server.port}` };
+}
+
+interface BuildOptions {
+  modelUrl: string;
+  dataDir: string;
+  installGrant?: boolean;
+  /** Native (ProcessManager-style) sessions visible to the broker/MCP handler but never executors. */
+  nativeSessions?: Map<string, any>;
+  /** Stub model runner for drain/lifecycle tests where the model is not under test. */
+  runnerFactory?: () => WorkspaceE1ModelRunner;
+  protectedStateDir?: string;
+  isolatedHostRefusal?: () => string | null;
+  owner?: Awaited<ReturnType<typeof createOwnerWorkspace>>;
+}
+
+async function buildRuntime(opts: BuildOptions) {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const owner = opts.owner ?? await createOwnerWorkspace(nowSeconds);
+  const native = opts.nativeSessions ?? new Map<string, any>();
+  const nstack = startNStackDouble({ policyEventId: owner.init.policyEvent.id, members: [OWNER_PK, BOT_PK] });
+  cleanups.push(nstack.stop);
+  const executors = new E1ExecutorRegistry();
+  const botRecord = { id: "bot-key", userNpub: OWNER_NPUB, botNpub: BOT_NPUB, botPubkeyHex: BOT_PK } as any;
+  const keyVault = { withKey: async (_record: any, fn: (key: Uint8Array) => any) => await fn(new Uint8Array(BOT_SK)) };
+  const broker = new CapabilityBroker({
+    getSession: (id: string) => executors.get(id) ?? native.get(id) ?? null,
+    workspaceE1ProtectedState: opts.protectedStateDir ? createFileProtectedStatePersistence(opts.protectedStateDir) : null,
+    botKeyStore: { getActiveKeyForUser: () => botRecord, getActiveKeyForBotNpub: (npub: string) => (npub === BOT_NPUB ? botRecord : null) },
+    keyVault,
+  } as any);
+  const expectations = new WorkspaceE1ExpectationStore(join(opts.dataDir, "workspace-e1.db"));
+  const store = new WorkspaceE1ExecutionStore(join(opts.dataDir, "workspace-e1.db"));
+  cleanups.push(() => { expectations.close(); store.close(); });
+  const controlPlane = new WorkspaceE1ControlPlane({
+    custody: broker.workspaceE1Custody, expectations, keyVault, isolatedHostRefusal: opts.isolatedHostRefusal,
+    botKeyStore: { getActiveKeyForBotNpub: (npub) => (npub === BOT_NPUB ? botRecord : null) },
+  });
+
+  if (opts.installGrant !== false) {
+    const proof = await controlPlane.signRecipientProof(botRecord, WS_ID, { anchorEvent: owner.invite.anchorEvent, inviteSecretHex: bytesToHex(owner.invite.inviteSecret!) });
+    const granted = await owner.ownerRing.issueInviteKeyGrants({ workspace_uuid: WS_ID, inviterSecretKey: new Uint8Array(32).fill(0x11), anchorEvent: owner.invite.anchorEvent, recipientProofEvent: proof.event, inviteSecret: owner.invite.inviteSecret! });
+    await controlPlane.installGrant(botRecord, WS_ID, {
+      grantEvent: granted.grantEvents[0], epochEvents: [owner.init.epochEvent], policyEvent: owner.init.policyEvent,
+      trust: { kind: "invite", pin: { inviter_pubkey: OWNER_PK, anchor_event_id: owner.invite.anchorEvent.id, key_commitment: JSON.parse(owner.init.epochEvent.content)[5] }, anchorEvent: owner.invite.anchorEvent, recipientProofEvent: proof.event },
+    });
+  }
+
+  const record = {
+    subscriptionId: "sub-e1", workspaceId: WS_ID, towerServiceNpub: OWNER_NPUB, backendConnectionId: null, botNpub: BOT_NPUB,
+    managedByNpub: OWNER_NPUB, backendBaseUrl: nstack.url, sourceAppNpub: OWNER_NPUB,
+  } as any;
+  const towerContext: E1TowerContext = { backendBaseUrl: nstack.url, appNpub: OWNER_NPUB, botIdentity: { botNpub: BOT_NPUB, botPubkeyHex: BOT_PK, botSecret: new Uint8Array(BOT_SK) } as any };
+
+  const toolGateway = createWorkspaceE1ToolGateway({ custody: broker.workspaceE1Custody, isRegisteredExecutor: (id) => executors.has(id), getSession: (id) => executors.get(id), getRuntimeContext: () => towerContext });
+  const mcpHandler = createWingmanMcpApiHandler({
+    getSession: (id: string) => executors.get(id) ?? native.get(id) ?? null,
+    listSessions: () => [],
+    workspaceE1Tools: toolGateway,
+    isWorkspaceE1Expected: (ws: string) => expectations.isEncryptedExpected(ws),
+    isE1ExecutorSession: (id: string) => executors.has(id),
+    resolveFlightDeckDirectContext: () => ({ subscriptionId: record.subscriptionId, backendBaseUrl: nstack.url, appNpub: OWNER_NPUB, botIdentity: towerContext.botIdentity }),
+    getFlightDeckRuntimeContext: () => ({ ...towerContext, workspaceId: WS_ID }),
+  } as any);
+  const autopilot = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname.startsWith("/api/mcp/capabilities/")) return (await broker.handle(req, url, req.method as any)) ?? new Response("not found", { status: 404 });
+      return await handleWingmanMcpRoute(req, url, req.method, {
+        mcpCallerGate: (request, u) => gateMcpCaller(request, u, { resolveBearerSession: (r) => broker.resolveBearerSession(r), isExecutorSession: (id) => executors.has(id) }),
+        capabilityBrokerApiHandler: (request, u, method) => broker.handle(request, u, method as any),
+        wingmanMcpApiHandler: (request, u, method) => mcpHandler(request, u, method),
+      });
+    },
+  });
+  cleanups.push(() => autopilot.stop(true));
+  const autopilotUrl = `http://127.0.0.1:${autopilot.port}`;
+
+  const runtime = new WorkspaceE1SubscriptionRuntime({
+    expectations, store, custody: broker.workspaceE1Custody,
+    withBotSecretKey: async (_subscription, fn) => await fn(new Uint8Array(BOT_SK)),
+    createModelRunner: (subscription) => opts.runnerFactory?.() ?? new RestrictedPiE1ModelRunner({
+      registry: executors, subscription,
+      resolveModel: () => ({ baseUrl: `${opts.modelUrl}/v1`, modelId: "probe" }),
+      resolveBinaries: () => resolveE1PiBinaries(process.env),
+      piAcpCli: PI_ACP_CLI, wingmanUrl: autopilotUrl,
+      issueCapability: (request) => broker.issueSessionCapability(request),
+      revokeCapability: (sessionId) => { broker.revokeSession(sessionId); },
+      timeoutMs: 40_000,
+    }),
+  });
+  return { owner, nstack, broker, controlPlane, expectations, store, executors, runtime, record, towerContext, botRecord, autopilotUrl, nowSeconds };
+}
+
+function scanDir(dir: string): string {
+  return readdirSync(dir).map((name) => readFileSync(join(dir, name)).toString("latin1")).join("\n");
+}
+
+describe.skipIf(!pinnedPiAvailable())("E1 runtime: subscription poll -> restricted Pi -> typed MCP -> encrypted reply", () => {
+  test("executes one admitted instruction end to end with encrypted reply, no addressing and no durable plaintext", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-e2e-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const model = startModelDouble();
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir });
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Please summarise ${CANARY} for @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, message);
+
+    expect(rt.expectations.isEncryptedExpected(WS_ID)).toBe(true);
+    expect(rt.runtime.legacyGate(rt.record)).toBe("drop");
+
+    const result = await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(result).toEqual({ status: "encrypted", dispatched: 1, skipped: 0 });
+
+    // Model saw only typed tools; its tool call went through the real route and returned decrypted thread content.
+    expect(model.requests[0].tools.map((t: any) => t.function.name).sort()).toEqual([...E1_PI_TOOL_NAMES].sort());
+    expect(JSON.stringify(model.requests[0].messages)).toContain(CANARY);
+    expect(JSON.stringify(model.requests[1].messages)).toContain(CANARY);
+
+    // Exactly one encrypted write, structural fields only, ciphertext only, no I / notify.
+    expect(rt.nstack.state.writes).toHaveLength(1);
+    const write = JSON.parse(rt.nstack.state.writes[0]!.bodyText);
+    expect(Object.keys(write).sort()).toEqual(["e1", "expected_policy_generation"]);
+    expect(write.e1.i_event).toBeUndefined();
+    expect(rt.nstack.state.writes[0]!.bodyText).not.toContain(CANARY);
+    expect(rt.nstack.state.writes[0]!.bodyText).not.toContain(REPLY);
+    const manifest = verifyWriteManifestEvent(write.e1.m_event);
+    expect(manifest.author_pubkey).toBe(BOT_PK);
+    expect(manifest.notify_pubkeys).toEqual([]);
+    expect(manifest.header.thread_mode).toBe("none");
+    expect(manifest.header.channel_uuid).toBe(message.enc.header.channel_uuid);
+    const decrypted = await rt.owner.ownerRing.decryptForWorkspace({
+      workspace_uuid: WS_ID, epoch: manifest.header.epoch, containerBytes: decodeBase64Url(write.e1.container_b64url, { fieldName: "c" }),
+      expectedContentDigest: manifest.content_digest,
+      expectedContext: { ...manifest.header } as any,
+    });
+    const reply = decodeMessagePayload(decrypted.plaintext);
+    expect(reply.body).toBe(REPLY);
+    expect(reply.mentions).toEqual([]);
+
+    // Ephemeral executor is gone; second poll neither re-runs the model nor writes again.
+    expect(rt.executors.listStatus()).toEqual([]);
+    const again = await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(again).toEqual({ status: "encrypted", dispatched: 0, skipped: 1 });
+    expect(model.requests).toHaveLength(2);
+    expect(rt.nstack.state.writes).toHaveLength(1);
+
+    // Durable stores hold opaque refs only.
+    const bytes = scanDir(dataDir);
+    expect(bytes).not.toContain(CANARY);
+    expect(bytes).not.toContain(REPLY);
+    expect(bytes).not.toContain(bytesToHex(BOT_SK));
+  }, 60_000);
+
+  test("lock, restart without custody, standard downgrade and unknown state refuse with zero model calls or writes", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-neg-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const model = startModelDouble();
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir });
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Locked ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, message);
+
+    // Model-callable lock no longer exists; the control plane lock wipes keys but not the expectation.
+    rt.broker.workspaceE1Custody.lock(BOT_PK);
+    expect((await rt.runtime.poll(rt.record, rt.towerContext)).status).toBe("encrypted");
+    expect(rt.expectations.isEncryptedExpected(WS_ID)).toBe(true);
+    expect(rt.runtime.legacyGate(rt.record)).toBe("drop");
+    expect(rt.store.getInstructionOutcome(WS_ID, message.instructionUuid)).toBeNull(); // transient: retried after unlock
+
+    // Restart: fresh custody and runtime over the same durable expectation DB.
+    const restarted = await buildRuntime({ modelUrl: model.url, dataDir, installGrant: false });
+    expect(restarted.expectations.isEncryptedExpected(WS_ID)).toBe(true);
+    admitOwnerMessage(restarted.nstack.state, message);
+    restarted.nstack.state.policyEventId = rt.nstack.state.policyEventId;
+    expect((await restarted.runtime.poll(restarted.record, restarted.towerContext)).status).toBe("encrypted");
+
+    // Server downgrade to standard and unknown state both refuse.
+    restarted.nstack.state.mode = "standard";
+    expect(await restarted.runtime.poll(restarted.record, restarted.towerContext)).toEqual({ status: "refused", reason: "server_reports_standard_for_encrypted_workspace" });
+    restarted.nstack.state.mode = "encrypted_active";
+    restarted.nstack.state.stateFailure = 500;
+    expect((await restarted.runtime.poll(restarted.record, restarted.towerContext)).status).toBe("refused");
+
+    expect(model.requests).toHaveLength(0);
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    expect(restarted.nstack.state.writes).toHaveLength(0);
+  }, 60_000);
+
+  test("authority revoked before inference or before the reply effect yields no model call or no write", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-auth-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    let revokeOnModelCall: (() => void) | null = null;
+    const model = startModelDouble(() => revokeOnModelCall?.());
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir });
+
+    const first = await createOwnerMentionMessage(rt.owner.ownerRing, `Revoked ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, first);
+    rt.nstack.state.members = [BOT_PK]; // author removed before inference
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.store.getInstructionOutcome(WS_ID, first.instructionUuid)).toBe("authority_lost");
+    expect(model.requests).toHaveLength(0);
+
+    rt.nstack.state.members = [OWNER_PK, BOT_PK];
+    rt.nstack.state.instructions = [];
+    const second = await createOwnerMentionMessage(rt.owner.ownerRing, `Late revoke ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, second);
+    revokeOnModelCall = () => { rt.nstack.state.members = [BOT_PK]; };
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(model.requests.length).toBeGreaterThan(0);
+    expect(rt.store.getInstructionOutcome(WS_ID, second.instructionUuid)).toBe("authority_lost");
+    expect(rt.nstack.state.writes).toHaveLength(0);
+  }, 60_000);
+
+  test("an unavailable restricted executor refuses before any claim, model call or write", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-ready-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const model = startModelDouble();
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir });
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Unready ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, message);
+    const unready = new WorkspaceE1SubscriptionRuntime({
+      expectations: rt.expectations, store: rt.store, custody: rt.broker.workspaceE1Custody,
+      withBotSecretKey: async (_s, fn) => await fn(new Uint8Array(BOT_SK)),
+      createModelRunner: () => { throw new Error("must not build a runner"); },
+      executorReady: () => false,
+    });
+    expect(await unready.poll(rt.record, rt.towerContext)).toEqual({ status: "refused", reason: "e1_executor_unavailable" });
+    expect(rt.store.getClaim(WS_ID, message.instructionUuid)).toBeNull();
+    expect(model.requests).toHaveLength(0);
+    expect(rt.nstack.state.writes).toHaveLength(0);
+  }, 30_000);
+
+  test("route identity: executor sessions are unreachable without their own capability and limited to typed reads", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-gate-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const model = startModelDouble();
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir });
+    const executorId = "e1-exec-probe";
+    rt.executors.register({ id: executorId, npub: OWNER_NPUB, status: "running", agent: "pi", metadata: { sessionClass: "flightdeck_e1_executor", flightdeckWorkspaceId: WS_ID, agentChatBotNpub: BOT_NPUB, flightdeckAgentNpub: BOT_NPUB, flightdeckTowerServiceNpub: OWNER_NPUB, flightdeckSubscriptionId: "sub-e1", flightdeckChannelId: CHAN_ID } } as any,
+      { sessionId: executorId, workspaceId: WS_ID, instructionWorkspaceRecord: "r", state: "running", startedAt: new Date().toISOString() });
+    const token = rt.broker.issueSessionCapability({ sessionId: executorId, ownerNpub: OWNER_NPUB, botNpub: BOT_NPUB, workspaceId: WS_ID, policy: { mode: "none", operations: ["identity.read"] } as any }).token;
+    const call = async (path: string, body: Record<string, unknown>, bearer?: string) => {
+      const res = await fetch(`${rt.autopilotUrl}${path}`, { method: "POST", headers: { "content-type": "application/json", ...(bearer ? { authorization: `Bearer ${bearer}`, "x-wingman-capability-nonce": crypto.randomUUID().replaceAll("-", "") } : {}) }, body: JSON.stringify(body) });
+      return { status: res.status, code: ((await res.json().catch(() => ({}))) as any).code };
+    };
+    expect(await call("/api/mcp/wingman/flightdeck", { sessionId: executorId, action: "thread_read" })).toMatchObject({ status: 403, code: "encrypted_executor_identity_required" });
+    expect(await call("/api/mcp/wingman/memory/search", { sessionId: executorId, query: "x" })).toMatchObject({ status: 403 });
+    expect(await call("/api/mcp/wingman/logs", { sessionId: "someone-else", id: executorId })).toMatchObject({ status: 403, code: "encrypted_executor_identity_required" });
+    expect(await call("/api/mcp/wingman/memory/search", { sessionId: executorId, query: "x" }, token)).toMatchObject({ status: 403, code: "encrypted_tool_policy_denied" });
+    expect(await call("/api/mcp/wingman/flightdeck", { sessionId: "other-session", action: "thread_read" }, token)).toMatchObject({ status: 403, code: "mcp_session_mismatch" });
+    expect(await call("/api/mcp/wingman/flightdeck", { sessionId: executorId, action: "chat_reply", body: "x" }, token)).toMatchObject({ status: 409, code: "unsupported_crypto_capability" });
+    expect(await call("/api/mcp/capabilities/workspace-encryption/lock", { sessionId: executorId }, token)).toMatchObject({ status: 403, code: "workspace_e1_control_plane_only" });
+    expect(rt.expectations.isEncryptedExpected(WS_ID)).toBe(true);
+  }, 30_000);
+});
+
+const stubRunner = (reply = "STUB-REPLY"): WorkspaceE1ModelRunner => ({ runInference: async () => ({ replyBody: reply }) });
+
+describe("E1 runtime repairs (7ea re-review)", () => {
+  test("B1: a native session bound to the encrypted workspace is refused for every action before any decrypt or write", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-b1-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const native = new Map<string, any>();
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, nativeSessions: native, runnerFactory: () => stubRunner() });
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Native ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, message);
+    native.set("codex-1", { id: "codex-1", npub: OWNER_NPUB, status: "running", agent: "codex", metadata: {
+      AGENT: true, agentChatBotNpub: BOT_NPUB, flightdeckAgentNpub: BOT_NPUB, flightdeckTowerServiceNpub: OWNER_NPUB,
+      flightdeckSubscriptionId: "sub-e1", flightdeckWorkspaceId: WS_ID, flightdeckChannelId: CHAN_ID,
+    } });
+    const token = rt.broker.issueSessionCapability({ sessionId: "codex-1", ownerNpub: OWNER_NPUB, botNpub: BOT_NPUB, workspaceId: WS_ID, policy: { mode: "none", operations: ["identity.read"] } as any }).token;
+    const before = rt.nstack.state.requests.length;
+    for (const action of ["thread_read", "chat_reply", "task_create", "task_get", "task_state", "doc_create", "doc_get", "doc_update"]) {
+      const res = await fetch(`${rt.autopilotUrl}/api/mcp/wingman/flightdeck`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "x-wingman-capability-nonce": crypto.randomUUID().replaceAll("-", "") },
+        body: JSON.stringify({ sessionId: "codex-1", action, body: "x", title: "x" }),
+      });
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as any).code).toBe("unsupported_crypto_capability");
+    }
+    expect(rt.nstack.state.requests.slice(before).filter((r) => r.path.includes("/messages") || r.path.includes("/revisions"))).toEqual([]);
+    expect(rt.nstack.state.writes).toHaveLength(0);
+  }, 30_000);
+
+  test("pagination: budget stop mid-page never skips; continuation resumes, then resets after a full sweep", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-page-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, runnerFactory: () => stubRunner() });
+    rt.nstack.state.pageLimit = 3; // page 1 = items 0-2 (settled), page 2 = items 3-4 (both unsettled)
+    const messages = [];
+    for (let i = 0; i < 5; i += 1) {
+      const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Item ${i} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+      admitOwnerMessage(rt.nstack.state, message);
+      messages.push(message);
+    }
+    // Items 0-2 are already settled; items 3 and 4 share page 2, so the budget stops mid-page.
+    for (const message of messages.slice(0, 3)) rt.store.recordInstructionOutcome(WS_ID, message.instructionUuid, "failed");
+    const instructionCursors = () => rt.nstack.state.requests.filter((r) => r.path.endsWith("/encryption/instructions")).map((r) => r.cursor ?? null);
+
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ status: "encrypted", dispatched: 1 });
+    expect(rt.store.getClaim(WS_ID, messages[3]!.instructionUuid)?.state).toBe("completed");
+    const firstPollCursors = instructionCursors();
+    const page2Cursor = firstPollCursors[1]!;
+    expect(page2Cursor).not.toBeNull();
+
+    // Next poll resumes at page 2's request cursor (re-reading item 3 as settled) and executes item 4.
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ status: "encrypted", dispatched: 1 });
+    expect(instructionCursors()[firstPollCursors.length]).toBe(page2Cursor);
+    expect(rt.store.getClaim(WS_ID, messages[4]!.instructionUuid)?.state).toBe("completed");
+
+    // After a full sweep the following poll starts again from the beginning.
+    const count = instructionCursors().length;
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ status: "encrypted", dispatched: 0 });
+    expect(instructionCursors()[count]).toBeNull();
+    expect(rt.nstack.state.writes).toHaveLength(2);
+  }, 30_000);
+
+  test("expired instructions are settled client-side with no hydrate, decrypt or claim", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-expired-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    let runs = 0;
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, runnerFactory: () => ({ runInference: async () => { runs += 1; return { replyBody: "x" }; } }) });
+    const old = await createOwnerMentionMessage(rt.owner.ownerRing, `Old @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds - 4_000);
+    admitOwnerMessage(rt.nstack.state, old);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.store.getInstructionOutcome(WS_ID, old.instructionUuid)).toBe("expired");
+    expect(rt.store.getClaim(WS_ID, old.instructionUuid)).toBeNull();
+    expect(rt.nstack.state.requests.some((r) => r.path.includes("/revisions/"))).toBe(false);
+    expect(runs).toBe(0);
+  }, 30_000);
+
+  test("M1/L4: unknown E1 status holds legacy dispatch with bounded probe backoff; positive capability absence is standard", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-m1-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, installGrant: false, runnerFactory: () => stubRunner() });
+    const record = { ...rt.record, subscriptionId: "sub-standard", workspaceId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" };
+    expect(rt.runtime.legacyGate(record)).toBe("hold");
+    rt.nstack.state.capabilities = null;
+    expect(await rt.runtime.poll(record, rt.towerContext)).toEqual({ status: "refused", reason: "e1_capability_unknown" });
+    expect(rt.runtime.legacyGate(record)).toBe("hold");
+    const probes = rt.nstack.state.requests.filter((r) => r.path.endsWith("/service")).length;
+    expect(await rt.runtime.poll(record, rt.towerContext)).toEqual({ status: "refused", reason: "e1_probe_backoff" });
+    expect(rt.nstack.state.requests.filter((r) => r.path.endsWith("/service")).length).toBe(probes);
+    rt.nstack.state.capabilities = ["flightdeck_pg_v1"];
+    rt.runtime.resetProbe(record.subscriptionId);
+    expect(await rt.runtime.poll(record, rt.towerContext)).toEqual({ status: "standard" });
+    expect(rt.runtime.legacyGate(record)).toBe("deliver");
+  }, 30_000);
+
+  test("L1: generic failures are bounded and terminal; definitive NStack rejection is terminal at once", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-l1-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    let runs = 0;
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, runnerFactory: () => ({ runInference: async () => { runs += 1; throw new Error("model crashed"); } }) });
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `Flaky @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, message);
+    for (let i = 0; i < 5; i += 1) await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(runs).toBe(3);
+    expect(rt.store.getInstructionOutcome(WS_ID, message.instructionUuid)).toBe("failed");
+  }, 30_000);
+
+  test("G3: protected custody survives restart, is floored at verified pins, and wipes on tamper", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-g3-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const stateDir = join(dataDir, "workspace-e1-state");
+    const first = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, protectedStateDir: stateDir, runnerFactory: () => stubRunner() });
+    expect(first.broker.workspaceE1Custody.listProtectedState()).toEqual([{ botPubkeyHex: BOT_PK, workspaceUuid: WS_ID }]);
+
+    // Restart: fresh broker/custody over the same durable dirs; boot restore brings custody back.
+    const restarted = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, protectedStateDir: stateDir, installGrant: false, owner: first.owner, runnerFactory: () => stubRunner("RESTORED-REPLY") });
+    expect(restarted.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).lock_state).not.toBe("unlocked");
+    expect(await restarted.controlPlane.restoreAllPersisted()).toEqual([{ botPubkeyHex: BOT_PK, workspaceUuid: WS_ID, ok: true }]);
+    const message = await createOwnerMentionMessage(first.owner.ownerRing, `After restart ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, restarted.nowSeconds);
+    admitOwnerMessage(restarted.nstack.state, message);
+    restarted.nstack.state.policyEventId = first.owner.init.policyEvent.id;
+    expect(await restarted.runtime.poll(restarted.record, restarted.towerContext)).toMatchObject({ status: "encrypted", dispatched: 1 });
+    expect(restarted.nstack.state.writes).toHaveLength(1);
+
+    // A verified floor above the persisted state refuses restore (rollback) and leaves custody wiped.
+    restarted.expectations.markVerified({ workspace_uuid: WS_ID, mode: "encrypted_active", policy_generation: 5, policy_event_id: null, active_epoch: 1 });
+    const third = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, protectedStateDir: stateDir, installGrant: false, owner: first.owner, runnerFactory: () => stubRunner() });
+    const rolledBack = await third.controlPlane.restoreAllPersisted();
+    expect(rolledBack[0]?.ok).toBe(false);
+    expect(third.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual([]);
+
+    // Tampered blob is refused and wipes.
+    const blobPath = join(stateDir, `${BOT_PK}.${WS_ID}.e1state`);
+    const blob = readFileSync(blobPath, "utf8");
+    require("node:fs").writeFileSync(blobPath, blob.slice(0, -6) + (blob.endsWith("A") ? "BBBBBB" : "AAAAAA"));
+    const fourth = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir: mkdtempSync(join(tmpdir(), "e1-g3b-")), protectedStateDir: stateDir, installGrant: false, owner: first.owner, runnerFactory: () => stubRunner() });
+    expect((await fourth.controlPlane.restoreAllPersisted())[0]?.ok).toBe(false);
+    expect(fourth.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual([]);
+
+    // Durable state holds no plaintext canary or bot key.
+    const bytes = scanDir(stateDir);
+    expect(bytes).not.toContain(CANARY);
+    expect(bytes).not.toContain(bytesToHex(BOT_SK));
+  }, 60_000);
+
+  test("M4: E1 keys are refused while native agent sessions run on the host", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-m4-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, installGrant: false, isolatedHostRefusal: () => "e1_isolated_host_required", runnerFactory: () => stubRunner() });
+    const url = new URL("http://127.0.0.1/api/workspace-encryption/control/install-grant");
+    const res = await rt.controlPlane.handle(new Request(url.toString(), { method: "POST", body: JSON.stringify({ botNpub: BOT_NPUB, workspaceId: WS_ID, grantEvent: {} }) }), url, "POST", { ownerNpub: OWNER_NPUB });
+    expect(res?.status).toBe(409);
+    expect(((await res!.json()) as any).code).toBe("e1_isolated_host_required");
+    expect(rt.broker.workspaceE1Custody.getStatus(BOT_PK, WS_ID).held_epochs).toEqual([]);
+  }, 30_000);
+});

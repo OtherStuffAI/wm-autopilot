@@ -1,5 +1,6 @@
 import { type EventTemplate, finalizeEvent } from "nostr-tools";
 import { matchesExactNostrTags, type NostrKindConstraint } from "../signing/nostr-kind-policy";
+import { reservedE1EventError } from "../signing/reserved-event-policy";
 import { object, SecretError, isValidSecretKind, type SecretPolicy } from "./secret-policy";
 
 export function signSecretEvent(key: Uint8Array, value: unknown, policy: SecretPolicy) {
@@ -16,6 +17,7 @@ export function signSecretEvent(key: Uint8Array, value: unknown, policy: SecretP
     || event.tags.some(tag => !Array.isArray(tag) || tag.length < 1 || (all && tag.length > 64) || tag.some(item => typeof item !== "string")
       || (!all && !rule.allowedTagNames.includes(tag[0])))) throw new SecretError("event_policy_denied", 403);
   const tags = event.tags as string[][];
+  if (reservedE1EventError(rule.kind, event.content, tags)) throw new SecretError("event_policy_denied", 403);
   if (tags.reduce((total, tag) => total + tag.reduce((sum, item) => sum + Buffer.byteLength(item), 0), 0) > rule.maxTagBytes
     || !matchesExactNostrTags(tags, rule.exactTags)
     || (rule.requiredTags ?? []).some(([name, value]) => !tags.some(tag => tag[0] === name && tag[1] === value))) throw new SecretError("event_policy_denied", 403);

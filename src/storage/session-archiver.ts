@@ -3,6 +3,7 @@ import { messageStore } from "./message-store";
 import type { ProcessManager } from "../agents/process-manager";
 import type { SessionSnapshot } from "../agents/process-manager";
 import { normaliseSessionMetadata } from "../sessions/session-metadata";
+import { shouldPersistPlaintextForSession } from "../signing/encrypted-session-policy";
 
 const ARCHIVE_DELAY_MS = 5000;
 
@@ -50,6 +51,13 @@ const archiveSession = (sessionId: string, manager: ProcessManager): void => {
     const archiveMetadata = resolveArchiveMetadata(storedSession, session, sessionId);
     if (!archiveMetadata) {
       console.warn(`[archive] Session ${sessionId} metadata not found, skipping archive`);
+      return;
+    }
+
+    // Encrypted workspace sessions must NEVER persist plaintext conversation transcripts to durable archives.
+    if (!shouldPersistPlaintextForSession({ metadata: archiveMetadata.metadata })) {
+      manager.deleteSession(sessionId);
+      messageStore.removeSession(sessionId);
       return;
     }
 

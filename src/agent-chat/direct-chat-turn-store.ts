@@ -168,6 +168,11 @@ export class DirectChatTurnStore {
   }
 
   save(record: DirectChatTurnRecord): DirectChatTurnRecord {
+    // Encrypted workspace turns MUST use ciphertext-only WorkspaceE1ExecutionStore — never silently persist plaintext.
+    if (record.promptType === 'encrypted_direct_chat'
+      && (record.prompt || record.replyBody || record.publicationPayload)) {
+      throw new Error('Encrypted direct chat turns cannot persist plaintext prompt/reply in DirectChatTurnStore; use WorkspaceE1ExecutionStore.');
+    }
     // After freezing, only lease-aware delivery methods own state transitions.
     // Generic runtime snapshots must not rewind retries or publication binding.
     this.db.query(`INSERT INTO agent_direct_chat_turns

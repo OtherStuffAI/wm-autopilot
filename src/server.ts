@@ -1,4 +1,6 @@
 import { createAppDataBindingAuthorizer } from "./signing/app-data-binding";
+import { createWorkspaceE1Foundation, createWorkspaceE1Runtime } from "./server/bootstrap/workspace-e1-composition";
+import { gateMcpCaller } from "./server/mcp-caller-gate";
 import { sessionRecord } from "./sessions/session-record";
 import { createModelProviderService } from "./model-providers/provider-service";
 import { configureRemoteStorageSignerGuard, createRemoteStorageSignerGuard } from "./wapps/remote-storage-runtime";
@@ -682,6 +684,7 @@ const botCryptoApiHandler = createBotCryptoApiHandler({
   getInstanceIdentity: () => wingmanInstanceIdentity,
 });
 const wingmanDataDir = new URL("../data", import.meta.url).pathname;
+const workspaceE1 = createWorkspaceE1Foundation(wingmanDataDir);
 const importedSecretStore = new SecretStore(join(wingmanDataDir, "imported-secrets.sqlite"), join(wingmanDataDir, "imported-secrets", "master.key"));
 const hostedSiteSigner = new HostedSiteSigner(join(wingmanDataDir, "hosted-site-grants.sqlite"), importedSecretStore,
   (appId) => appRegistry.getApp(appId));
@@ -884,7 +887,8 @@ const capabilityBroker = new CapabilityBroker({
   botKeyStore,
   keyVault: brokerKeyVault,
   getInstanceIdentity: () => wingmanInstanceIdentity,
-  getSession: (sessionId) => manager?.getSession(sessionId) ?? null,
+  getSession: (sessionId) => manager?.getSession(sessionId) ?? workspaceE1.executors.get(sessionId),
+  workspaceE1ProtectedState: workspaceE1.protectedState,
   hasWappLoginAuthority: (input) => hasWappLoginAuthority(input,
     (sessionId) => manager?.getSession(sessionId),
     (triggerId) => schedulerStore.getJob(triggerId)?.wappActivityInstallationId,
@@ -894,6 +898,21 @@ const capabilityBroker = new CapabilityBroker({
   gitCredential: towerGitCredentialBroker,
   wallet: walletRuntime.adapter,
 });
+const workspaceE1Runtime = createWorkspaceE1Runtime({
+  foundation: workspaceE1,
+  broker: capabilityBroker,
+  botKeyStore,
+  keyVault: brokerKeyVault,
+  getSession: (sessionId) => manager?.getSession(sessionId) ?? workspaceE1.executors.get(sessionId),
+  getRuntimeContext: (subscriptionId) => {
+    const context = workspaceSubscriptionManager.getFlightDeckRuntimeContext(subscriptionId);
+    return context ? { ...context, subscriptionId } : null;
+  },
+  listNativeSessions: () => manager?.listSessions() ?? [],
+  stopNativeSession: (sessionId) => manager.stopSession(sessionId),
+  wingmanUrl: `http://127.0.0.1:${config.port}`,
+});
+workspaceSubscriptionManager.setWorkspaceE1Runtime(workspaceE1Runtime.subscriptionRuntime);
 const applicationSigner = new ApplicationSigner(join(wingmanDataDir, "application-grants.db"),
   (npub) => botKeyStore.getActiveKeyForBotNpub(npub), brokerKeyVault);
 const unixSigner = process.env.WINGMAN_SIGNER_SOCKET
@@ -938,6 +957,8 @@ const agentProfileKeyRotation = new AgentProfileKeyRotation({
   },
 });
 manager = new ProcessManager(config, {
+  // Encrypted workspaces run only through the ephemeral restricted-Pi executor, never native sessions.
+  refuseWorkspaceSession: (workspaceId) => workspaceE1Runtime.refuseNativeSession(workspaceId),
   resolveModelProvider: input => modelProviderService.gateway.issue(input.sessionId, {
     ownerNpub: input.ownerNpub, workspaceId: input.workspaceId, identityNpub: input.botNpub, context: "session", contextId: input.botNpub,
   }, input.model),
@@ -1004,7 +1025,10 @@ const sharedInstanceAccessEnabled = isSharedInstanceAccessEnabled();
 const documentDirectStore = new DocumentDirectStore();
 
 const wingmanMcpApiHandler = createWingmanMcpApiHandler({
-  getSession: (sid: string) => manager.getSession(sid) ?? null,
+  getSession: (sid: string) => manager.getSession(sid) ?? workspaceE1.executors.get(sid),
+  workspaceE1Tools: workspaceE1Runtime.toolGateway,
+  isWorkspaceE1Expected: (workspaceId) => workspaceE1.expectations.isEncryptedExpected(workspaceId),
+  isE1ExecutorSession: (sessionId) => workspaceE1.executors.has(sessionId),
   listSessions: () => manager.listSessions(),
   createSession: (agent, dir, name, explicitNpub, origin, metadata) =>
     manager.createSession(agent, dir, name, origin, undefined, explicitNpub, metadata),
@@ -1040,6 +1064,7 @@ const wingmanMcpApiHandler = createWingmanMcpApiHandler({
   removePinnedFile: (sid, filePath) => manager.removePinnedFile(sid, filePath),
   setPinnedFiles: (sid, filePaths, activeFilePath) => manager.setPinnedFiles(sid, filePaths, activeFilePath),
   pipelineStore,
+  workspaceE1Custody: capabilityBroker.workspaceE1Custody,
   getBotIdentityForSubscription: (subscriptionId) =>
     workspaceSubscriptionManager.getRuntimeBotIdentity(subscriptionId),
   getFlightDeckRuntimeContext: (subscriptionId) =>
@@ -2685,6 +2710,8 @@ workspaceSubscriptionManager.setDispatchPipelineRuntime(dispatchPipelineRuntime)
 
 setLiveSubscriptionIdentityResolver((subscriptionId, botNpub) =>
   workspaceSubscriptionManager.getLiveActivityIdentity(subscriptionId, botNpub));
+// Restore E1 custody from protected state (verified floor) before any subscription polls.
+await workspaceE1Runtime.restoreCustodyAtBoot();
 await workspaceSubscriptionManager.startupReload();
 const agentProfileMetadataCache = new AgentProfileMetadataCache({
   store: agentDefinitionStore,
@@ -2815,6 +2842,11 @@ const handleApi = createApiRouteHandler({
   nip98ApiHandler,
   botCryptoApiHandler,
   capabilityBrokerApiHandler: (request, url, method) => capabilityBroker.handle(request, url, method),
+  mcpCallerGate: (request, url) => gateMcpCaller(request, url, {
+    resolveBearerSession: (req) => capabilityBroker.resolveBearerSession(req),
+    isExecutorSession: (sessionId) => workspaceE1.executors.has(sessionId),
+  }),
+  workspaceE1ControlPlane: workspaceE1Runtime.controlPlane,
   secretRoutesContext: {
     testModelProvider: (owner, workspace, identity) => modelProviderService.test(owner, workspace, identity),
     hostedSiteSigner,

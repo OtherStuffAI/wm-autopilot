@@ -71,6 +71,8 @@ export function assertSecretUse(record: { ownerNpub: string; workspaceId: string
     || (consumer.context === "session" && consumer.contextId !== consumer.identityNpub)) throw new SecretError("secret_use_denied", 403);
 }
 
+import { E1_RESERVED_NOSTR_KINDS } from "../signing/reserved-event-policy";
+
 export function isValidSecretKind(kind: unknown): kind is number {
-  return typeof kind === "number" && Number.isInteger(kind) && kind >= 0 && kind <= 65535;
+  return typeof kind === "number" && Number.isInteger(kind) && kind >= 0 && kind <= 65535 && !E1_RESERVED_NOSTR_KINDS.has(kind);
 }

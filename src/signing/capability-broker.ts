@@ -2,7 +2,9 @@ import { invalidAppDataSigningUrl, appDataSigningTarget, type AppDataBinding } f
 import { sessionIdentityBinding } from "./session-identity-binding";
 import { executeSessionProvider } from "../model-providers/provider-session";
 import { learningGrantTagRefusal, splitLearningGrantTags } from "./learning-grant-tag";
-import { reservedEventError } from "./reserved-event-policy";
+import { reservedEventError, reservedNip44PlaintextError } from "./reserved-event-policy";
+import { WorkspaceE1BrokerCustody, type E1RecordReadAuthorityChecker } from "./workspace-e1-broker-ops";
+import type { WorkspaceE1ProtectedStatePersistence } from "./workspace-e1-protected-state";
 import { adminMaySignEvent } from "./admin-signing-policy";
 import { consumeSessionSecret } from "../secrets/secret-session";
 import { SecretError } from "../secrets/secret-policy";
@@ -245,6 +247,10 @@ export interface CapabilityBrokerDependencies {
   audit?: (entry: CapabilityAuditEntry) => void;
   now?: () => number;
   stateStore?: CapabilityBrokerStateStore;
+  workspaceE1Custody?: WorkspaceE1BrokerCustody;
+  workspaceE1ProcessIsolated?: boolean;
+  workspaceE1ProtectedState?: WorkspaceE1ProtectedStatePersistence | null;
+  authorizeE1RecordRead?: E1RecordReadAuthorityChecker | null;
   getInstanceIdentity?: () => {
     npub: string;
     pubkeyHex: string;
@@ -352,9 +358,15 @@ export class CapabilityBroker {
   private readonly capabilitiesById = new Map<string, CapabilityRecord>();
   private readonly capabilityHashesBySession = new Map<string, Set<string>>();
   private readonly reissueHandoffsByHash = new Map<string, { sessionId: string; replacementToken: string }>();
+  readonly workspaceE1Custody: WorkspaceE1BrokerCustody;
   private readonly now: () => number;
 
   constructor(private readonly deps: CapabilityBrokerDependencies) {
+    this.workspaceE1Custody = deps.workspaceE1Custody ?? new WorkspaceE1BrokerCustody({
+      processIsolated: deps.workspaceE1ProcessIsolated === true,
+      protectedState: deps.workspaceE1ProtectedState ?? null,
+      authorizeRecordRead: deps.authorizeE1RecordRead ?? null,
+    });
     this.now = deps.now ?? Date.now;
     for (const persisted of deps.stateStore?.load() ?? []) {
       // Retain revoked spend records as accounting tombstones, never authority.
@@ -536,6 +548,20 @@ export class CapabilityBroker {
     return revoked;
   }
 
+  /**
+   * Resolves the caller's live session binding from its bearer capability without consuming a
+   * nonce. Route guards use this as the authenticated identity instead of a request-body sessionId.
+   */
+  resolveBearerSession(request: Request): { sessionId: string; workspaceId: string | null; botPubkeyHex: string } | null {
+    const token = readBearerToken(request);
+    if (!token) return null;
+    const capability = this.capabilitiesByHash.get(tokenHash(token));
+    if (!capability || capability.revokedAtMs !== null || capability.expiresAtMs <= this.now()) return null;
+    const session = this.deps.getSession(capability.sessionId);
+    if (!session || session.status === "stopped" || session.status === "error" || session.npub !== capability.ownerNpub) return null;
+    return { sessionId: capability.sessionId, workspaceId: capability.workspaceId ?? null, botPubkeyHex: capability.botPubkeyHex };
+  }
+
   getPublicIdentity(sessionId: string): { botNpub: string; botPubkeyHex: string } | null {
     const session = this.deps.getSession(sessionId);
     if (!session?.npub || session.status === "stopped" || session.status === "error") return null;
@@ -576,6 +602,9 @@ export class CapabilityBroker {
     if (method === "GET" && url.pathname === "/api/mcp/capabilities/identity") {
       return await this.handleIdentity(request);
     }
+    if (method === "GET" && url.pathname === "/api/mcp/capabilities/workspace-encryption/status") {
+      return await this.handleWorkspaceE1Status(request);
+    }
     if (method !== "POST") return jsonError("Not found", 404);
     if (url.pathname === "/api/mcp/capabilities/reissue-adopt") return await this.handleReissueAdopt(request);
     if (url.pathname === "/api/mcp/capabilities/refresh") return await this.handleRefresh(request);
@@ -591,6 +620,14 @@ export class CapabilityBroker {
     if (url.pathname === "/api/mcp/capabilities/nip44/decrypt") return await this.handleNip44Decrypt(request);
     if (url.pathname === "/api/mcp/capabilities/blossom/authorize") return await this.handleBlossomAuthorize(request);
     if (url.pathname === "/api/mcp/capabilities/wallet") return await this.handleWallet(request);
+    if (url.pathname.startsWith("/api/mcp/capabilities/workspace-encryption/")) {
+      // Key custody mutation, raw encrypt/decrypt and locks are trusted control-plane or in-process
+      // operations; no session capability (and therefore no model) may invoke them.
+      return Response.json({
+        error: "Workspace encryption custody operations are not available to session capabilities",
+        code: "workspace_e1_control_plane_only",
+      }, { status: 403 });
+    }
     return jsonError("Not found", 404);
   }
 
@@ -1183,14 +1220,39 @@ export class CapabilityBroker {
     if (constraint.maxCiphertextBytes !== undefined && Buffer.byteLength(ciphertext) > constraint.maxCiphertextBytes) {
       return this.denied(authorized.capability, "nip44.decrypt", "NIP-44 ciphertext exceeds policy", 400);
     }
+    if (this.workspaceE1Custody.isBlockedGrantCiphertext(ciphertext)) {
+      return this.denied(
+        authorized.capability,
+        "nip44.decrypt",
+        "E1 workspace key grant ciphertext cannot be unwrapped through generic nip44_decrypt; use install_workspace_grant",
+      );
+    }
     try {
       const plaintext = await this.withAuthorizedKey(authorized, (secretKey) => nip44Decrypt(ciphertext, secretKey, peer));
+      const reservedError = reservedNip44PlaintextError(plaintext);
+      if (reservedError) {
+        return this.denied(authorized.capability, "nip44.decrypt", reservedError);
+      }
       this.audit(authorized.capability, "nip44.decrypt", "allowed");
       return Response.json({ plaintext, decryptedBy: authorized.capability.botPubkeyHex, decryptedByNpub: authorized.capability.botNpub });
     } catch (error) {
       if (error instanceof BrokerKeyNotProvisionedError) throw error;
       return this.denied(authorized.capability, "nip44.decrypt", "NIP-44 decryption failed", 400);
     }
+  }
+
+  private async handleWorkspaceE1Status(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+    const workspaceId = url.searchParams.get("workspaceId")?.trim() ?? "";
+    const authorized = await this.authorize(request, "identity.read", sessionId);
+    if (authorized instanceof Response) return authorized;
+    const effectiveWorkspace = workspaceId || authorized.capability.workspaceId || "";
+    if (!effectiveWorkspace) return jsonError("workspaceId is required", 400);
+    if (authorized.capability.workspaceId && effectiveWorkspace !== authorized.capability.workspaceId) {
+      return this.denied(authorized.capability, "identity.read", "Workspace does not match bound session workspace");
+    }
+    return Response.json(this.workspaceE1Custody.getStatus(authorized.capability.botPubkeyHex, effectiveWorkspace));
   }
 
   private async handleBlossomAuthorize(request: Request): Promise<Response> {

@@ -465,3 +465,49 @@ describe("owner-space WApp Tower binding isolation", () => {
     }
   });
 });
+
+describe("owner-space encrypted-workspace control plane", () => {
+  const owner = "npub1admin";
+  const delegate = "npub1agent";
+  const controllerAuth: RequestAuthContext = {
+    npub: delegate, actorNpub: delegate, signerNpub: delegate, subjectNpub: delegate, targetOwnerNpub: delegate,
+    session: null, authMethod: "nip98", capabilitySessionId: "delegated-controller-session",
+  };
+  function controlContext(scopes: string[] | null, calls: Array<{ path: string; ownerNpub: string | null }>): OwnerSpaceRoutesContext {
+    return {
+      workspaceDelegationStore: {
+        findActiveDelegation: (candidateOwner: string, candidateDelegate: string, scope?: string) => {
+          if (!scopes || candidateOwner !== owner || candidateDelegate !== delegate) return null;
+          if (scope && !scopes.includes(scope)) return null;
+          return { id: "d-1", ownerNpub: owner, delegateNpub: delegate, scopes, resourceFilters: {}, billingMode: "owner", spendLimitSats: null,
+            createdAt: 1, expiresAt: null, revokedAt: null, signedPayload: "s", signature: "s", eventId: null, createdBy: owner } as WorkspaceDelegationRecord;
+        },
+      } as OwnerSpaceRoutesContext["workspaceDelegationStore"],
+      workspaceE1ControlPlane: {
+        handle: async (_request: Request, url: URL, _method: string, principal: { ownerNpub: string } | null) => {
+          calls.push({ path: url.pathname, ownerNpub: principal?.ownerNpub ?? null });
+          return Response.json({ ok: true });
+        },
+      },
+    } as unknown as OwnerSpaceRoutesContext;
+  }
+  const request = () => new Request(`http://localhost/api/owners/${owner}/workspace-encryption/control/install-grant`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ botNpub: "npub1bot", workspaceId: "w" }),
+  });
+
+  test("a broker-signed delegated controller with sessions:manage reaches the control plane as the owner", async () => {
+    const calls: Array<{ path: string; ownerNpub: string | null }> = [];
+    const req = request();
+    const res = await handleOwnerSpaceApi(req, new URL(req.url), "POST", controllerAuth, controlContext([DelegationScopes.SessionsManage], calls));
+    expect(res?.status).toBe(200);
+    expect(calls).toEqual([{ path: "/api/workspace-encryption/control/install-grant", ownerNpub: owner }]);
+  });
+
+  test("a delegate without sessions:manage is denied before the control plane runs", async () => {
+    const calls: Array<{ path: string; ownerNpub: string | null }> = [];
+    const req = request();
+    const res = await handleOwnerSpaceApi(req, new URL(req.url), "POST", controllerAuth, controlContext([DelegationScopes.SessionsRead], calls));
+    expect(res?.status).toBe(403);
+    expect(calls).toEqual([]);
+  });
+});

@@ -1,4 +1,5 @@
 import { discoverNStackWorkspaces } from "./nstack-discovery";
+import type { E1LegacyGate, WorkspaceE1SubscriptionRuntime } from "./workspace-e1-subscription-runtime";
 import { connectNStackWorkspaces, type NStackWorkspaceConnection } from "./nstack-connect";
 import { selectFlightDeckTransportSubscription, type FlightDeckTransportBinding } from "./flightdeck-session-transport";
 import { consumeTowerEventStream } from "./tower-event-stream";
@@ -1126,6 +1127,7 @@ export class WorkspaceSubscriptionManager {
   private readonly getInstanceIdentity: () => WingmanInstanceIdentity | null;
   private chatRuntime: AgentChatSessionRuntime | null;
   private taskDirectRuntime: TaskDirectRuntime | null;
+  private workspaceE1Runtime: WorkspaceE1SubscriptionRuntime | null = null;
   private documentDirectRuntime: DocumentDirectRuntime | null;
   private agentWorkRuntime: AgentWorkSessionRuntime | null;
   private agentCommentRuntime: AgentCommentSessionRuntime | null;
@@ -1255,6 +1257,31 @@ export class WorkspaceSubscriptionManager {
 
   setTaskDirectRuntime(taskDirectRuntime: TaskDirectRuntime | null): void {
     this.taskDirectRuntime = taskDirectRuntime;
+  }
+
+  setWorkspaceE1Runtime(workspaceE1Runtime: WorkspaceE1SubscriptionRuntime | null): void {
+    this.workspaceE1Runtime = workspaceE1Runtime;
+  }
+
+  /**
+   * Encrypted min-ref poll inside the subscription's own loop, returning the legacy gate:
+   * "deliver" (positively standard), "drop" (encrypted; legacy events ignored) or "hold"
+   * (E1 status unknown; legacy events must not be fetched, hydrated or acknowledged yet).
+   */
+  private async pollWorkspaceE1(record: WorkspaceSubscriptionRecord, botIdentity: RuntimeBotIdentity): Promise<E1LegacyGate> {
+    if (!this.workspaceE1Runtime) return 'deliver';
+    try {
+      await this.workspaceE1Runtime.poll(record, {
+        backendConnectionId: record.backendConnectionId,
+        subscriptionId: record.subscriptionId,
+        backendBaseUrl: record.backendBaseUrl,
+        appNpub: record.sourceAppNpub,
+        botIdentity,
+      });
+    } catch (error) {
+      console.warn(`[workspace-e1] subscription=${record.subscriptionId} poll failed: ${getErrorDetailCode(error) ?? 'e1_poll_failed'}`);
+    }
+    return this.workspaceE1Runtime.legacyGate(record);
   }
 
   setDocumentDirectRuntime(documentDirectRuntime: DocumentDirectRuntime | null): void {
@@ -3900,7 +3927,12 @@ export class WorkspaceSubscriptionManager {
             ? null
             : await ensureNotificationOnlyCeiling(context);
           if (ceiling?.status === 'verified') ceilingVerified = true;
-          result = ceiling && ceiling.status !== 'verified' ? ceiling : await processor.pollOnce(record, context);
+          const e1Gate = !ceiling || ceiling.status === 'verified' ? await this.pollWorkspaceE1(record, identity) : 'hold';
+          result = ceiling && ceiling.status !== 'verified'
+            ? ceiling
+            : e1Gate === 'hold'
+              ? { status: 'backoff', code: 'e1_status_unknown', message: 'Encrypted workspace status is not yet known.' }
+              : await processor.pollOnce(record, context);
         } catch (error) {
           result = { status: 'backoff', code: getErrorDetailCode(error) ?? 'agent_inbox_failed', message: error instanceof Error ? error.message : String(error) };
         } finally {
@@ -4340,7 +4372,12 @@ export class WorkspaceSubscriptionManager {
 
         while (!signal.aborted && !runtime.removed && runtime.abortController?.signal === signal) {
           record = this.store.getBySubscriptionId(subscriptionId) ?? record;
-          if (usesMeshEvents) {
+          if (usesMeshEvents && await this.pollWorkspaceE1(record, runtime.botIdentity) !== 'hold') {
+            // M2: a healthy stream must not starve E1; poll it on the same cadence inside this owner.
+            const e1Timer = setInterval(() => {
+              const latest = this.store.getBySubscriptionId(subscriptionId);
+              if (latest) void this.pollWorkspaceE1(latest, runtime.botIdentity);
+            }, this.flightDeckPgEventPollIntervalMs);
             try {
               const audience = await this.reconcileFlightDeckAudience(record, runtime.botIdentity, signal);
               await consumeTowerEventStream({
@@ -4364,6 +4401,7 @@ export class WorkspaceSubscriptionManager {
                 deliver: async (event) => {
                   const latest = this.store.getBySubscriptionId(subscriptionId);
                   if (!latest) throw new Error("Tower event subscription disappeared");
+                  if (this.workspaceE1Runtime?.legacyGate(latest) === 'hold') throw new Error("e1_status_unknown");
                   record = await this.handleFlightDeckPgEvent(latest, event);
                 },
               });
@@ -4373,10 +4411,18 @@ export class WorkspaceSubscriptionManager {
               record = this.store.getBySubscriptionId(subscriptionId) ?? record;
               record.sseStatus = "backoff";
               this.saveRecord(record);
+            } finally {
+              clearInterval(e1Timer);
             }
             if (signal.aborted || runtime.abortController?.signal !== signal) return;
             record = this.store.getBySubscriptionId(subscriptionId) ?? record;
           }
+          if (await this.pollWorkspaceE1(record, runtime.botIdentity) === 'hold') {
+            // Unknown E1 status: fetch nothing and acknowledge nothing until it is known.
+            await sleepWithAbort(this.flightDeckPgEventPollIntervalMs, signal);
+            continue;
+          }
+          if (signal.aborted || runtime.removed || runtime.abortController?.signal !== signal) return;
           const cursor = record.lastSyncCursor ?? encodeFlightDeckPgEventCursor(0);
           const audienceNpubs = await this.reconcileFlightDeckAudience(record, runtime.botIdentity, signal);
           const pollStartedAt = Date.now();
@@ -4562,6 +4608,11 @@ export class WorkspaceSubscriptionManager {
     record: WorkspaceSubscriptionRecord,
     event: FlightDeckPgEvent,
   ): Promise<WorkspaceSubscriptionRecord> {
+    // Encrypted workspaces dispatch only through verified E1 min-refs; legacy events are never hydrated.
+    // Unknown E1 status throws before any cursor acknowledgement so the event is redelivered later.
+    const e1Gate = this.workspaceE1Runtime?.legacyGate(record) ?? 'deliver';
+    if (e1Gate === 'drop') return record;
+    if (e1Gate === 'hold') throw new Error('e1_status_unknown');
     const eventId = typeof event.event_id === 'string' ? event.event_id : typeof event.id === 'string' ? event.id : null;
     const eventType = typeof event.event_type === 'string' ? event.event_type : 'flightdeck_pg.event';
     if (event.entity_type === 'message' && event.operation !== 'deleted') {

@@ -7,6 +7,7 @@ import {
   type Nip98ExtraTagRule,
 } from "./capability-broker";
 import { normalizeNostrKindRules } from "./nostr-kind-policy";
+import { E1_RESERVED_NOSTR_KINDS } from "./reserved-event-policy";
 export {
   MAX_CUSTOM_NOSTR_CONTENT_BYTES,
   MAX_CUSTOM_NOSTR_TAGS,
@@ -125,6 +126,9 @@ export function validateSigningPolicyDraft(input: SigningPolicyDraft): SigningPo
   const eventKinds = [...new Set(input.eventKinds)].sort((left, right) => left - right);
   if (operations.includes("nostr.sign") && eventKinds.includes(27_235)) {
     throw new Error("Generic Nostr policies cannot add kind 27235");
+  }
+  if (eventKinds.some((kind) => E1_RESERVED_NOSTR_KINDS.has(kind))) {
+    throw new Error("Generic Nostr policies cannot add reserved workspace encryption kinds (9338, 9339, 9340)");
   }
   if (operations.includes("nip98.sign") && !eventKinds.includes(27_235)) {
     throw new Error("NIP-98 policies must declare event kind 27235");

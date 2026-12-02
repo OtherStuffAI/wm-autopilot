@@ -1,4 +1,5 @@
 import { handleWappRegisteredAppStorageRoute } from "./wapp-registered-app-storage-route";
+import { handleWingmanMcpRoute } from "./wingman-mcp-route";
 import { handleModelProviderRoutes } from "../model-providers/provider-routes";
 import { handleWappRemoteStorageRoute } from "./wapp-remote-storage-route";
 import { createApiRequestAuth } from "./api-request-auth";
@@ -163,6 +164,10 @@ export interface ApiRoutesContext {
   remoteInstructRoutesContext: RemoteInstructRoutesContext;
   cloudflareTunnelRoutesContext?: CloudflareTunnelRoutesContext;
   isAppAdminNpub?: (npub: string | null | undefined) => boolean;
+  /** Binds `/api/mcp/wingman/*` callers to their presented session capability before any handler runs. */
+  mcpCallerGate?: (request: Request, url: URL) => Promise<Response | null>;
+  /** Owner-authorized encrypted-workspace custody control plane (`/api/workspace-encryption/control/*`). */
+  workspaceE1ControlPlane?: { handle(request: Request, url: URL, method: string, principal: { ownerNpub: string } | null): Promise<Response | null> };
   workspaceDelegationStore: WorkspaceDelegationStore;
   sessionDispatchService?: SessionDispatchService;
 
@@ -344,6 +349,17 @@ function createResolvedApiRouteHandler(ctx: ApiRoutesContext) {
         async () => await handleLiveThreadActivityApi(request, url, method, controlAuthContext, ctx.liveThreadActivityRoutesContext)
           ?? handleControlPlaneApi(request, url, method, controlAuthContext, ctx.controlPlaneRoutesContext),
       );
+      if (response) return response;
+    }
+
+    if (pathname.startsWith("/api/workspace-encryption/control/") && ctx.workspaceE1ControlPlane) {
+      const controlAuthContext = authContext.session ? authContext : await ctx.resolveNip98AuthContext(request, url, authContext);
+      // Owner = session cookie or the owner's own NIP-98 (including a user-approved Tier-2 grant, which is
+      // signed with the owner's key). Bot/agent or session-capability signatures are never an owner.
+      const ownerSigned = controlAuthContext.session
+        || (controlAuthContext.authMethod === "nip98" && !controlAuthContext.delegatedByBot && !controlAuthContext.capabilitySessionId);
+      const ownerNpub = ownerSigned ? getEffectiveOwnerNpub(controlAuthContext) : null;
+      const response = await ctx.workspaceE1ControlPlane.handle(request, url, method, ownerNpub ? { ownerNpub } : null);
       if (response) return response;
     }
 
@@ -747,34 +763,7 @@ function createResolvedApiRouteHandler(ctx: ApiRoutesContext) {
       if (!isLocalhostRequest(request, ctx)) {
         return Response.json({ error: "Forbidden" }, { status: 403 });
       }
-      if (pathname === "/api/mcp/wingman/flightdeck" || pathname === '/api/mcp/wingman/project-tool') {
-        if (!ctx.capabilityBrokerApiHandler) {
-          return Response.json({ error: "Capability broker is not configured" }, { status: 503 });
-        }
-        const body = await request.clone().json().catch(() => ({})) as { sessionId?: unknown };
-        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-        if (!sessionId) {
-          return Response.json({ error: "sessionId is required" }, { status: 400 });
-        }
-        const identityUrl = new URL("/api/mcp/capabilities/identity", url);
-        identityUrl.searchParams.set("sessionId", sessionId);
-        const identityRequest = new Request(identityUrl.toString(), {
-          method: "GET",
-          headers: {
-            authorization: request.headers.get("authorization") ?? "",
-            "x-wingman-capability-nonce": request.headers.get("x-wingman-capability-nonce") ?? "",
-          },
-        });
-        const identityResponse = await ctx.capabilityBrokerApiHandler(identityRequest, identityUrl, "GET");
-        if (!identityResponse?.ok) {
-          return identityResponse ?? Response.json({ error: "Capability validation failed" }, { status: 403 });
-        }
-      }
-      const response = await ctx.wingmanMcpApiHandler(request, url, method);
-      if (response) {
-        return response;
-      }
-      return Response.json({ error: "Not found" }, { status: 404 });
+      return await handleWingmanMcpRoute(request, url, method, ctx);
     }
     if (pathname.startsWith("/api/caprover")) {
       const denied = await ctx.ensureApiAccess(ctx.AccessActions.DeploymentsManage, request, url, authContext);
@@ -934,6 +923,7 @@ function createResolvedApiRouteHandler(ctx: ApiRoutesContext) {
                 }
               : undefined,
             auditExecution: ctx.auditExecution,
+            workspaceE1ControlPlane: ctx.workspaceE1ControlPlane,
           }),
       );
       if (ownerSpaceResult) return ownerSpaceResult;

@@ -273,6 +273,11 @@ export type RecordAdapterUsage = (data: {
 }) => Promise<void>;
 
 export interface ProcessManagerOptions {
+  /**
+   * Returns a refusal reason when a native session must not start, be rebound or be rehydrated: for an
+   * encrypted workspace id, or ("" = any workspace) while this host holds E1 key custody.
+   */
+  refuseWorkspaceSession?: (workspaceId: string) => string | null;
   resolveModelProvider?: (input: { sessionId: string; ownerNpub: string; botNpub: string; workspaceId: string; model: string }) => { baseUrl: string; token: string };
   resolveBillingLaunchConfig?: (input: BillingLaunchInput) => Promise<BillingLaunchResult>;
   recordAdapterUsage?: RecordAdapterUsage;
@@ -506,6 +511,7 @@ export class ProcessManager {
   private readonly isAdminNpub?: ProcessManagerOptions["isAdminNpub"];
   private readonly resolveModelProvider?: ProcessManagerOptions["resolveModelProvider"];
   private readonly issueSessionCapability?: ProcessManagerOptions["issueSessionCapability"];
+  private readonly refuseWorkspaceSession?: ProcessManagerOptions["refuseWorkspaceSession"];
   private readonly revokeSessionCapabilities?: ProcessManagerOptions["revokeSessionCapabilities"];
   private readonly resolveTowerGitGatewayOrigins?: ProcessManagerOptions["resolveTowerGitGatewayOrigins"];
   private readonly sessions = new Map<string, AgentSession>();
@@ -524,6 +530,7 @@ export class ProcessManager {
     this.isAdminNpub = options.isAdminNpub;
     this.resolveModelProvider = options.resolveModelProvider;
     this.issueSessionCapability = options.issueSessionCapability;
+    this.refuseWorkspaceSession = options.refuseWorkspaceSession;
     this.revokeSessionCapabilities = options.revokeSessionCapabilities;
     this.resolveTowerGitGatewayOrigins = options.resolveTowerGitGatewayOrigins;
   }
@@ -562,12 +569,20 @@ export class ProcessManager {
     return snapshot;
   }
 
+  /** `refuseWorkspaceSession` receives "" for unbound sessions so host-level gates (E1 key custody) also apply. */
+  private assertWorkspaceSessionAllowed(workspaceId: string | null | undefined): void {
+    const id = typeof workspaceId === "string" ? workspaceId.trim() : "";
+    const refusal = this.refuseWorkspaceSession?.(id) ?? null;
+    if (refusal) throw new Error(refusal);
+  }
+
   updateSessionMetadata(id: string, metadata: SessionMetadataInput): SessionSnapshot | null {
     const session = this.sessions.get(id);
     if (!session) {
       return null;
     }
     assertInterviewMetadataUpdate(session.metadata, metadata as Record<string, unknown>);
+    this.assertWorkspaceSessionAllowed(metadata?.flightdeckWorkspaceId ?? session.metadata.flightdeckWorkspaceId);
     session.metadata = normaliseSessionMetadata({
       ...session.metadata,
       ...(metadata ?? {}),
@@ -632,6 +647,7 @@ export class ProcessManager {
     if (!definition) {
       throw new Error(`Unknown agent: ${agent}`);
     }
+    this.assertWorkspaceSessionAllowed(metadata?.flightdeckWorkspaceId);
 
     const tinfoil = metadata?.modelProvider === "tinfoil" || model?.startsWith("tinfoil/") === true;
     if (tinfoil && !["pi", "opencode", "goose"].includes(agent)) throw new Error("tinfoil_runner_unsupported");
@@ -1134,6 +1150,11 @@ export class ProcessManager {
   rehydrateSession(input: RehydrateSessionInput): SessionSnapshot | null {
     const definition = this.config.agents[input.agent];
     if (!definition) {
+      return null;
+    }
+    // Warm restart must not revive a native session onto an encrypted workspace or E1 host.
+    const workspaceId = (input.metadata as { flightdeckWorkspaceId?: string } | undefined)?.flightdeckWorkspaceId;
+    if (this.refuseWorkspaceSession?.(workspaceId ?? "") ?? null) {
       return null;
     }
 
