@@ -1,6 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
+import {
+  applyIsolatedPiAcpEnv,
+  enforceIsolatedPiInstanceSettings,
+  resolveIsolatedPiAcpEnv,
+} from "./pi-acp-env";
 
 // This entrypoint is exclusive to the release-test Docker image. Normal boot
 // never imports it, and no authentication or broker policy is replaced.
@@ -43,18 +48,21 @@ if (decoded.type !== "nsec" || nip19.npubEncode(getPublicKey(decoded.data)) !== 
   throw new Error("Invalid isolated bootstrap identity");
 }
 decoded.data.fill(0);
+const resolvedPiEnv = resolveIsolatedPiAcpEnv(process.env);
 Object.assign(process.env, {
   ADMIN_NPUB: identity.npub,
   IDENTITY_SESSION_SECRET: identity.cookieSecret,
   WINGMAN_SETUP_NONINTERACTIVE: "true",
   DEFAULT_AGENT: "pi",
-  PI_ACP_CLI: "/app/scripts/isolated-test/deterministic-acp.ts",
   DIRECTORY_DEF: "/workspace",
   FOLDERACCESS: "/workspace",
   AGENT_SPAWN_MODE: "bun",
   AGENT_CHAT_YOKE_CLI_PATH: "/app/node_modules/@runwingman/flightdeck-cli/src/cli.js",
   AGENT_CHAT_YOKE_TRANSLATORS_PATH: "/app/node_modules/@runwingman/flightdeck-cli/src/translators.js",
 });
+applyIsolatedPiAcpEnv(process.env, resolvedPiEnv);
+const { instanceSettingsStore } = await import("../../src/storage/instance-settings-store");
+enforceIsolatedPiInstanceSettings(instanceSettingsStore, resolvedPiEnv);
 const { FeatureFlagStore } = await import("../../src/storage/feature-flag-store");
 const flags = new FeatureFlagStore();
 flags.ensureDefaults([{ key: "pi-use-acp", label: "Pi ACP", state: "off" }]);

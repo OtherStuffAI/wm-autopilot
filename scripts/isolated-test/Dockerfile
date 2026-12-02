@@ -39,7 +39,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends git python3 mak
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./
-RUN WINGMAN_SKIP_AGENTAPI_INSTALL=1 bun install --frozen-lockfile --ignore-scripts
+COPY patches ./patches
+RUN WINGMAN_SKIP_AGENTAPI_INSTALL=1 bun install --frozen-lockfile --ignore-scripts \
+  && npm install -g --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@0.83.0 \
+  && test -x /usr/local/bin/pi \
+  && test "$(command -v pi)" = "/usr/local/bin/pi" \
+  && PI_OFFLINE=1 PI_TELEMETRY=0 /usr/local/bin/pi --version | grep -qx '0.83.0' \
+  && test -x /app/node_modules/.bin/pi-acp
 COPY src ./src
 COPY scripts ./scripts
 COPY clis ./clis
@@ -50,7 +56,7 @@ COPY --from=agentapi-builder /agentapi /app/out/agentapi
 COPY --from=fips-downloader /fips-release/fips /usr/local/bin/fips
 COPY --from=fips-downloader /fips-release/fipsctl /usr/local/bin/fipsctl
 COPY --from=fips-downloader /fips-release/fips.nft /etc/fips/fips.nft
-RUN chmod +x scripts/isolated-test/deterministic-acp.ts \
+RUN chmod +x scripts/isolated-test/deterministic-acp.ts scripts/isolated-test/pi-encrypted-no-tools.ts \
   && mkdir -p /app/data /app/tmp /workspace \
   && bun -e 'import { writeFile } from "node:fs/promises"; import { createAgentApiProvenance, getAgentApiProvenancePath } from "./src/server/bootstrap/agentapi-build.ts"; const p = "/app/out/agentapi"; await writeFile(getAgentApiProvenancePath(p), JSON.stringify(await createAgentApiProvenance(p, "/app")));' \
   && chown bun:bun /app /app/data /app/tmp /workspace

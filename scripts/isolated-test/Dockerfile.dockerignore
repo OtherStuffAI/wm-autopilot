@@ -4,6 +4,8 @@
 !bunfig.toml
 !src/**
 !scripts/**
+!clis/**
+!patches/**
 !public/**
 !config/**
 !vendor/**
