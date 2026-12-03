@@ -3236,6 +3236,41 @@ describe('WorkspaceSubscriptionManager', () => {
     });
   });
 
+  test('thread adoption acknowledges its message update without hydrating or redispatching old mentions', async () => {
+    const dbPath = makeTempDb();
+    const instanceIdentity = makeInstanceIdentity();
+    let hydrated = 0;
+    let dispatched = 0;
+    const { manager, store } = createTestManager(dbPath, new Map(), undefined, instanceIdentity, undefined, {
+      chatRuntime: { handleDirectChat: async () => { dispatched += 1; return { handled: true, reason: 'unexpected' }; } } as never,
+      fetchFlightDeckPgChannel: async () => ({ id: 'channel-1', workspace_id: 'workspace-1', metadata: {} }),
+      fetchFlightDeckPgChannelMessages: async () => {
+        hydrated += 1;
+        return { messages: [{ id: 'adopted-message', channel_id: 'channel-1', thread_id: 'canonical-thread',
+          body: 'An old agent mention remains unchanged', mentions: [{ type: 'agent', npub: instanceIdentity.npub }],
+          row_version: 3 }], next_cursor: null };
+      },
+    });
+    await seedLegacySharedSubscription(manager, store, { managedByNpub: 'npub1manager', packageJson: makeConnectPackageForWorkspace('workspace-1', 'npub1workspaceservice') });
+    const imported = await manager.importAgentConnectPackage({
+      managedByNpub: 'npub1manager', packageJson: makeConnectPackageForWorkspace('workspace-1', 'npub1workspaceservice'),
+      onboardingSource: 'nostr_33357',
+    });
+    const cursor = encodeFlightDeckPgEventCursor(204);
+    const result = await (manager as unknown as {
+      handleFlightDeckPgEvent: (record: WorkspaceSubscriptionRecord, event: Record<string, unknown>) => Promise<WorkspaceSubscriptionRecord>;
+    }).handleFlightDeckPgEvent(imported.subscription, {
+      event_id: 'adoption-update', cursor, workspace_id: 'workspace-1', channel_id: 'channel-1',
+      actor_id: 'actor-user', event_type: 'flightdeck_pg.message.updated', entity_type: 'message',
+      entity_id: 'adopted-message', operation: 'updated', row_version: 204, entity_row_version: 3,
+      payload: { thread_id: 'canonical-thread', source_adopted: true },
+    });
+    expect(hydrated).toBe(0);
+    expect(dispatched).toBe(0);
+    expect(result.lastSyncCursor).toBe(cursor);
+    expect(result.lastRoutingResult?.message).toContain('without Agent Direct dispatch');
+  });
+
   test('skips duplicate Flight Deck PG events already covered by the saved cursor', async () => {
     const dbPath = makeTempDb();
     const routeStore = new DispatchRouteStore(dbPath);

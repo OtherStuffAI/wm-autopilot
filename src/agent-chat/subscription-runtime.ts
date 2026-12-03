@@ -4620,6 +4620,15 @@ export class WorkspaceSubscriptionManager {
     if (e1Gate === 'hold') throw new Error('e1_status_unknown');
     const eventId = typeof event.event_id === 'string' ? event.event_id : typeof event.id === 'string' ? event.id : null;
     const eventType = typeof event.event_type === 'string' ? event.event_type : 'flightdeck_pg.event';
+    // Adoption changes only conversation ownership. The unchanged body and historical mentions are not a new instruction.
+    if (event.entity_type === 'message' && eventType === 'flightdeck_pg.message.updated'
+      && event.operation === 'updated' && event.payload?.source_adopted === true) {
+      record.lastRoutingResult = buildSuccessDiagnostic(
+        'Flight Deck PG source adoption acknowledged without Agent Direct dispatch.',
+        { subscription_id: record.subscriptionId, event_id: eventId, message_id: event.entity_id ?? null },
+      );
+      return this.saveRecord(this.recomputeHealth(record));
+    }
     if (event.entity_type === 'message' && event.operation !== 'deleted') {
       record = await this.handleFlightDeckPgChatEvent(record, event);
     } else if (event.entity_type === 'thread') {
