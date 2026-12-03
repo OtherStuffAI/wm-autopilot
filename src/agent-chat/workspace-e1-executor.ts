@@ -6,6 +6,9 @@ import type { AgentAdapter, AdapterSessionContext } from "../agents/agent-adapte
 import { AcpAdapter } from "../agents/acp-adapter";
 import { E1_ERROR_CODES, E1Error } from "../crypto/workspace-e1.ts";
 import type { DecodedE1Payload } from "../crypto/e1-private-payloads.ts";
+import { E1_PI_TOOLS } from "../agents/pi-e1/e1-pi-tool-contract.ts";
+import { E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED } from "../agents/pi-e1/restricted-pi-launcher.ts";
+import { newE1TurnNonce, verifyE1TurnEvidence } from "../agents/pi-e1/e1-turn-evidence.ts";
 import {
   buildE1PiAcpEnv,
   prepareE1PiAgentDir,
@@ -29,6 +32,8 @@ import type { WorkspaceE1ModelRunner } from "./workspace-e1-dispatch";
 export const E1_EXECUTOR_SESSION_CLASS = "flightdeck_e1_executor";
 const DEFAULT_TIMEOUT_MS = 180_000;
 const AGENT_DIR_PREFIX = "wingman-e1-pi-";
+/** The single E1 tool that `first_request_required` forces (same tool as the extension's FORCED_TOOL). */
+const REQUIRED_TOOL_ACTION = E1_PI_TOOLS[0].action;
 
 /** Read-only capability: the executor only proves its session identity to the typed MCP route. */
 export const E1_EXECUTOR_CAPABILITY_POLICY: SessionCapabilityPolicy = Object.freeze({
@@ -50,10 +55,19 @@ export function isE1ExecutorSession(session: Pick<SessionSnapshot, "metadata"> |
 }
 
 export class E1ExecutorRegistry {
-  private readonly sessions = new Map<string, { snapshot: SessionSnapshot; status: E1ExecutorStatus }>();
+  private readonly sessions = new Map<string, { snapshot: SessionSnapshot; status: E1ExecutorStatus; succeededActions: Set<string> }>();
 
   register(snapshot: SessionSnapshot, status: E1ExecutorStatus): void {
-    this.sessions.set(snapshot.id, { snapshot, status });
+    this.sessions.set(snapshot.id, { snapshot, status, succeededActions: new Set() });
+  }
+
+  /** Server-side tool evidence from the encrypted tool gateway (action and HTTP status only; no content). */
+  recordToolResult(sessionId: string, action: string, status: number): void {
+    if (status >= 200 && status < 300) this.sessions.get(sessionId)?.succeededActions.add(action);
+  }
+
+  hasSucceededToolCall(sessionId: string, action: string): boolean {
+    return this.sessions.get(sessionId)?.succeededActions.has(action) ?? false;
   }
 
   get(sessionId: string): SessionSnapshot | null {
@@ -186,7 +200,9 @@ export class RestrictedPiE1ModelRunner implements WorkspaceE1ModelRunner {
       const { token } = this.deps.issueCapability({
         sessionId, ownerNpub, botNpub, workspaceId: input.workspace_uuid, policy: E1_EXECUTOR_CAPABILITY_POLICY, ttlMs: timeoutMs + 30_000,
       });
-      const env = buildE1PiAcpEnv({ binaries, agentDir: agentDir.dir, model, wingmanUrl: this.deps.wingmanUrl, capability: token, sessionId });
+      const requiredTool = model.toolPolicy === E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED;
+      const turnNonce = requiredTool ? newE1TurnNonce() : undefined;
+      const env = buildE1PiAcpEnv({ binaries, agentDir: agentDir.dir, model, wingmanUrl: this.deps.wingmanUrl, capability: token, sessionId, turnNonce });
       const context: AdapterSessionContext = { id: sessionId, port: 0, agent: "pi", host: "127.0.0.1", workingDirectory: agentDir.dir, env };
       adapter = this.deps.createAdapter
         ? this.deps.createAdapter(context, env, this.deps.piAcpCli)
@@ -198,10 +214,20 @@ export class RestrictedPiE1ModelRunner implements WorkspaceE1ModelRunner {
         timer = setTimeout(() => reject(new E1Error(E1_ERROR_CODES.INSTRUCTION_STALE, "Encrypted executor turn timed out", 409)), timeoutMs);
       });
       await Promise.race([turn, timeout]);
+      // pi-acp reports every settled turn as end_turn (length, provider errors and text-only stops included), so under
+      // the required-tool policy a reply needs both the gateway's own record of a successful read and the extension's
+      // turn evidence (normal final stop after that read, MAC over this exact reply).
+      if (requiredTool && !this.deps.registry.hasSucceededToolCall(sessionId, REQUIRED_TOOL_ACTION)) {
+        throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, "Encrypted executor reply refused: the required thread read did not complete", 422);
+      }
       const messages = await adapter.fetchMessages();
       const reply = [...messages].reverse().find((message) => message.role === "agent" || message.role === "assistant");
       const replyBody = typeof reply?.content === "string" ? reply.content.trim() : "";
       if (!replyBody) throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, "Encrypted executor produced no final reply", 422);
+      if (requiredTool) {
+        const evidence = verifyE1TurnEvidence({ dir: agentDir.dir, sessionId, nonceHex: turnNonce!, replyBody });
+        if (!evidence.ok) throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Encrypted executor reply refused: turn evidence ${evidence.reason}`, 422);
+      }
       return { replyBody };
     } finally {
       if (timer) clearTimeout(timer);

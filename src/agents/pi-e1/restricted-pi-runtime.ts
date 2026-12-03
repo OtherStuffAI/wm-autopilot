@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { E1_PI_TOOL_POLICY_ENV, E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED, resolvePinnedPiCli } from "./restricted-pi-launcher.ts";
+import { E1_TURN_NONCE_ENV, isE1TurnNonce } from "./e1-turn-evidence.ts";
 
 /**
  * Autopilot-side preparation for restricted Pi E1 executor sessions: trusted model config, a private
@@ -90,7 +91,10 @@ export function buildE1PiAcpEnv(input: {
   wingmanUrl: string;
   capability: string;
   sessionId: string;
+  /** Per-turn evidence nonce; required with the tool policy and refused without it. */
+  turnNonce?: string;
 }): Record<string, string> {
+  if (input.model.toolPolicy ? !isE1TurnNonce(input.turnNonce) : input.turnNonce !== undefined) throw new Error("Invalid E1 turn nonce");
   return {
     PATH: [dirname(input.binaries.bunBin), dirname(input.binaries.nodeBin), "/usr/bin", "/bin"].join(":"),
     HOME: input.agentDir,
@@ -106,6 +110,6 @@ export function buildE1PiAcpEnv(input: {
     WINGMAN_URL: input.wingmanUrl,
     WINGMAN_CAPABILITY: input.capability,
     SESSION_ID: input.sessionId,
-    ...(input.model.toolPolicy ? { [E1_PI_TOOL_POLICY_ENV]: input.model.toolPolicy } : {}),
+    ...(input.model.toolPolicy ? { [E1_PI_TOOL_POLICY_ENV]: input.model.toolPolicy, [E1_TURN_NONCE_ENV]: input.turnNonce! } : {}),
   };
 }

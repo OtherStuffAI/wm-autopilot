@@ -122,6 +122,7 @@ export function createWorkspaceE1Runtime(input: {
     isRegisteredExecutor: (sessionId) => foundation.executors.has(sessionId),
     getSession: input.getSession,
     getRuntimeContext: input.getRuntimeContext,
+    recordToolResult: (sessionId, action, status) => foundation.executors.recordToolResult(sessionId, action, status),
   });
   const subscriptionRuntime = new WorkspaceE1SubscriptionRuntime({
     expectations: foundation.expectations,

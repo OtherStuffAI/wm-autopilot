@@ -8,6 +8,7 @@ import { restrictedHostRouteRefusal } from "../server/e1-restricted-host-routes"
 import { decodeMessagePayload } from "../crypto/e1-private-payloads.ts";
 import { E1_PI_TOOL_NAMES } from "../agents/pi-e1/e1-pi-tool-contract.ts";
 import { resolveE1PiBinaries } from "../agents/pi-e1/restricted-pi-runtime.ts";
+import { E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED } from "../agents/pi-e1/restricted-pi-launcher.ts";
 import { CapabilityBroker } from "../signing/capability-broker";
 import { WorkspaceE1ControlPlane } from "../signing/workspace-e1-control-plane";
 import { createWingmanMcpApiHandler } from "../mcp/wingman-api";
@@ -67,8 +68,38 @@ function startModelDouble(onRequest?: (count: number) => void) {
   return { requests, url: `http://127.0.0.1:${server.port}` };
 }
 
+type SseChunk = Record<string, unknown>;
+const CHUNK_BASE = { id: "x", object: "chat.completion.chunk", created: 0, model: "probe" };
+const textChunks = (content: string, finish: string): SseChunk[] => [
+  { ...CHUNK_BASE, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] },
+  { ...CHUNK_BASE, choices: [{ index: 0, delta: {}, finish_reason: finish }] },
+];
+const toolCallChunks = (finish: string): SseChunk[] => [
+  { ...CHUNK_BASE, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "flightdeck_thread_read", arguments: "{\"limit\":10}" } }] }, finish_reason: null }] },
+  { ...CHUNK_BASE, choices: [{ index: 0, delta: {}, finish_reason: finish }] },
+];
+
+/** Model double answering request n (1-based) with script(n); the last entry repeats. */
+function startScriptedModelDouble(script: Array<SseChunk[]>) {
+  const requests: any[] = [];
+  const server = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (!url.pathname.endsWith("/chat/completions")) return Response.json({ data: [{ id: "probe" }] });
+      requests.push(await req.json());
+      const chunks = script[Math.min(requests.length, script.length) - 1]!;
+      return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { requests, url: `http://127.0.0.1:${server.port}` };
+}
+
 interface BuildOptions {
   modelUrl: string;
+  /** Isolation-run Pi tool policy for the executor model config (absent = Pi defaults). */
+  toolPolicy?: typeof E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED;
   dataDir: string;
   installGrant?: boolean;
   /** Native (ProcessManager-style) sessions visible to the broker/MCP handler but never executors. */
@@ -134,6 +165,8 @@ async function buildRuntime(opts: BuildOptions) {
   const toolGateway = createWorkspaceE1ToolGateway({
     custody: broker.workspaceE1Custody, isRegisteredExecutor: (id) => executors.has(id), getSession: (id) => executors.get(id),
     getRuntimeContext: () => towerContext, audit: (entry) => toolAudits.push(entry),
+    // Same wiring as workspace-e1-composition.ts.
+    recordToolResult: (sessionId, action, status) => executors.recordToolResult(sessionId, action, status),
   });
   const mcpHandler = createWingmanMcpApiHandler({
     getSession: (id: string) => executors.get(id) ?? native.get(id) ?? null,
@@ -168,7 +201,7 @@ async function buildRuntime(opts: BuildOptions) {
     withBotSecretKey: async (_subscription, fn) => await fn(new Uint8Array(BOT_SK)),
     createModelRunner: (subscription) => opts.runnerFactory?.() ?? new RestrictedPiE1ModelRunner({
       registry: executors, subscription,
-      resolveModel: () => ({ baseUrl: `${opts.modelUrl}/v1`, modelId: "probe" }),
+      resolveModel: () => ({ baseUrl: `${opts.modelUrl}/v1`, modelId: "probe", ...(opts.toolPolicy ? { toolPolicy: opts.toolPolicy } : {}) }),
       resolveBinaries: () => resolveE1PiBinaries(process.env),
       piAcpCli: PI_ACP_CLI, wingmanUrl: autopilotUrl,
       issueCapability: (request) => broker.issueSessionCapability(request),
@@ -394,6 +427,113 @@ describe.skipIf(!pinnedPiAvailable())("E1 runtime: subscription poll -> restrict
 });
 
 const stubRunner = (reply = "STUB-REPLY"): WorkspaceE1ModelRunner => ({ runInference: async () => ({ replyBody: reply }) });
+
+describe.skipIf(!pinnedPiAvailable())("first_request_required: a gateway-recorded read plus Pi turn evidence admits an encrypted reply", () => {
+  const PREFIX = "Pong. How can I assist you today? PARTIAL-PREFIX-kappa";
+
+  async function run(script: Array<SseChunk[]>, setup?: (rt: Awaited<ReturnType<typeof buildRuntime>>, message: any) => Promise<void>) {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-runtime-required-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const model = startScriptedModelDouble(script);
+    const rt = await buildRuntime({ modelUrl: model.url, dataDir, toolPolicy: E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED });
+    const message = await createOwnerMentionMessage(rt.owner.ownerRing, `What time is it? ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, message);
+    await setup?.(rt, message);
+    const result = await rt.runtime.poll(rt.record, rt.towerContext);
+    return { model, rt, message, result };
+  }
+
+  function expectRefused(r: Awaited<ReturnType<typeof run>>) {
+    expect(r.result).toMatchObject({ status: "encrypted", dispatched: 1 });
+    expect(r.model.requests[0].tool_choice).toBe("required");
+    expect(r.rt.nstack.state.writes).toHaveLength(0);
+    expect(r.rt.store.getInstructionOutcome(WS_ID, r.message.instructionUuid)).toBe("invalid");
+    expect(r.rt.executors.listStatus()).toEqual([]);
+  }
+
+  test("control: a completed read then the answer is encrypted and posted once", async () => {
+    const r = await run([toolCallChunks("tool_calls"), textChunks(REPLY, "stop")]);
+    expect(r.result).toEqual({ status: "encrypted", dispatched: 1, skipped: 0 });
+    expect(r.model.requests[0]).toMatchObject({ tool_choice: "required", temperature: 0 });
+    expect(r.model.requests[1].tool_choice).toBeUndefined();
+    expect(r.rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 200 })]);
+    expect(r.rt.nstack.state.writes).toHaveLength(1);
+    const write = JSON.parse(r.rt.nstack.state.writes[0]!.bodyText);
+    const manifest = verifyWriteManifestEvent(write.e1.m_event);
+    const decrypted = await r.rt.owner.ownerRing.decryptForWorkspace({
+      workspace_uuid: WS_ID, epoch: manifest.header.epoch, containerBytes: decodeBase64Url(write.e1.container_b64url, { fieldName: "c" }),
+      expectedContentDigest: manifest.content_digest, expectedContext: { ...manifest.header } as any,
+    });
+    expect(decodeMessagePayload(decrypted.plaintext).body).toBe(REPLY);
+  }, 60_000);
+
+  test("a completed read then a final answer cut by length posts nothing (the gateway proof alone would admit it)", async () => {
+    const r = await run([toolCallChunks("tool_calls"), textChunks(PREFIX, "length")]);
+    expectRefused(r);
+    expect(r.model.requests).toHaveLength(2);
+    expect(r.rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 200 })]);
+  }, 60_000);
+
+  test("a completed read then a provider error after partial text posts nothing", async () => {
+    const r = await run([toolCallChunks("tool_calls"), textChunks(PREFIX, "content_filter")]);
+    expectRefused(r);
+    expect(r.rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 200 })]);
+  }, 60_000);
+
+  test("text before the tool call is bound by the evidence MAC and posted with the answer (ACP text equals Pi text)", async () => {
+    const PREAMBLE = "Let me read the thread first. ";
+    const r = await run([[
+      { ...CHUNK_BASE, choices: [{ index: 0, delta: { role: "assistant", content: PREAMBLE }, finish_reason: null }] },
+      ...toolCallChunks("tool_calls"),
+    ], textChunks(REPLY, "stop")]);
+    expect(r.rt.nstack.state.writes).toHaveLength(1);
+    const write = JSON.parse(r.rt.nstack.state.writes[0]!.bodyText);
+    const manifest = verifyWriteManifestEvent(write.e1.m_event);
+    const decrypted = await r.rt.owner.ownerRing.decryptForWorkspace({
+      workspace_uuid: WS_ID, epoch: manifest.header.epoch, containerBytes: decodeBase64Url(write.e1.container_b64url, { fieldName: "c" }),
+      expectedContentDigest: manifest.content_digest, expectedContext: { ...manifest.header } as any,
+    });
+    expect(decodeMessagePayload(decrypted.plaintext).body).toBe(`${PREAMBLE}${REPLY}`);
+  }, 60_000);
+
+  test("finish_reason length with a text prefix and zero tool calls posts nothing", async () => {
+    const r = await run([textChunks(PREFIX, "length")]);
+    expectRefused(r);
+    expect(r.model.requests).toHaveLength(1);
+    expect(r.rt.toolAudits).toEqual([]);
+  }, 60_000);
+
+  test("a provider error after partial text posts nothing", async () => {
+    const r = await run([textChunks(PREFIX, "content_filter")]);
+    expectRefused(r);
+    expect(r.rt.toolAudits).toEqual([]);
+  }, 60_000);
+
+  test("a text-only normal stop (tool choice ignored) posts nothing", async () => {
+    const r = await run([textChunks(PREFIX, "stop")]);
+    expectRefused(r);
+    expect(r.model.requests).toHaveLength(1);
+    expect(r.rt.toolAudits).toEqual([]);
+  }, 60_000);
+
+  test("a tool call truncated by length is never executed and the following answer posts nothing", async () => {
+    const r = await run([toolCallChunks("length"), textChunks(PREFIX, "stop")]);
+    expectRefused(r);
+    expect(r.model.requests).toHaveLength(2);
+    expect(r.rt.toolAudits).toEqual([]);
+  }, 60_000);
+
+  test("a read the gateway refused (non-2xx) does not count; the answer posts nothing", async () => {
+    const r = await run([toolCallChunks("tool_calls"), textChunks(PREFIX, "stop")], async (rt, message) => {
+      // A validly signed row from another thread makes the bound thread_read fail closed (422).
+      const other = await createOwnerMentionMessage(rt.owner.ownerRing, "Elsewhere", rt.nowSeconds, "dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+      rt.nstack.state.messages.push({ id: other.recordUuid, workspace_id: WS_ID, channel_id: message.enc.header.channel_uuid, thread_id: null,
+        metadata: { e1: { v: 1, family: "message", m_event: other.mEvent, container_b64url: other.containerB64 } } });
+    });
+    expectRefused(r);
+    expect(r.rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 422 })]);
+  }, 60_000);
+});
 
 describe("E1 runtime repairs (7ea re-review)", () => {
   test("B1: a native session bound to the encrypted workspace is refused for every action before any decrypt or write", async () => {

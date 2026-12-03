@@ -6,6 +6,8 @@ import { join } from "node:path";
 import flightDeckE1Extension, { applyFirstRequestRequired } from "./flightdeck-e1-extension.ts";
 import { buildRestrictedPiLaunch, E1_PI_TOOL_POLICY_ENV, E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED, RestrictedPiLaunchError } from "./restricted-pi-launcher.ts";
 import { buildE1PiAcpEnv, E1_PI_LAUNCHER_PATH, parseE1PiToolPolicy, prepareE1PiAgentDir, readE1PiModelConfig, resolveE1PiBinaries } from "./restricted-pi-runtime.ts";
+import { readFileSync } from "node:fs";
+import { E1_TURN_EVIDENCE_FILE, E1_TURN_NONCE_ENV, newE1TurnNonce, verifyE1TurnEvidence } from "./e1-turn-evidence.ts";
 
 function pinnedPiAvailable(): boolean {
   try {
@@ -69,32 +71,44 @@ describe("trusted flag plumbing", () => {
     expect(() => readE1PiModelConfig({ ...env, ENC_ISO_PI_TOOL_POLICY: "always" })).toThrow();
   });
 
-  test("the pi-acp env carries the policy only when configured; otherwise byte-identical keys", () => {
+  test("the pi-acp env carries the policy and its turn nonce only when configured; otherwise byte-identical keys", () => {
     const binaries = { nodeBin: "/n", bunBin: "/b", piCli: "/p" };
     const input = { binaries, agentDir: "/a", wingmanUrl: "http://127.0.0.1:1", capability: "c", sessionId: "s" };
+    const nonce = newE1TurnNonce();
     const off = buildE1PiAcpEnv({ ...input, model: { baseUrl: "u", modelId: "m" } });
-    const on = buildE1PiAcpEnv({ ...input, model: { baseUrl: "u", modelId: "m", toolPolicy: "first_request_required" } });
+    const on = buildE1PiAcpEnv({ ...input, model: { baseUrl: "u", modelId: "m", toolPolicy: "first_request_required" }, turnNonce: nonce });
     expect(off[E1_PI_TOOL_POLICY_ENV]).toBeUndefined();
+    expect(off[E1_TURN_NONCE_ENV]).toBeUndefined();
     expect(on[E1_PI_TOOL_POLICY_ENV]).toBe("first_request_required");
-    const { [E1_PI_TOOL_POLICY_ENV]: _flag, ...rest } = on;
+    expect(on[E1_TURN_NONCE_ENV]).toBe(nonce);
+    const { [E1_PI_TOOL_POLICY_ENV]: _flag, [E1_TURN_NONCE_ENV]: _nonce, ...rest } = on;
     expect(rest).toEqual(off);
+    // The nonce is coupled to the policy in both directions and must be exactly 64 lowercase hex.
+    expect(() => buildE1PiAcpEnv({ ...input, model: { baseUrl: "u", modelId: "m", toolPolicy: "first_request_required" } })).toThrow("Invalid E1 turn nonce");
+    expect(() => buildE1PiAcpEnv({ ...input, model: { baseUrl: "u", modelId: "m", toolPolicy: "first_request_required" }, turnNonce: nonce.toUpperCase() })).toThrow("Invalid E1 turn nonce");
+    expect(() => buildE1PiAcpEnv({ ...input, model: { baseUrl: "u", modelId: "m" }, turnNonce: nonce })).toThrow("Invalid E1 turn nonce");
   });
 
-  test("the extension registers the hook only under the exact policy and refuses any other value", () => {
-    const trusted = { WINGMAN_URL: "http://127.0.0.1:1", WINGMAN_CAPABILITY: "c", SESSION_ID: "s" };
+  test("the extension registers the hook and turn evidence only under the exact policy and refuses any other value", () => {
+    const trusted = { WINGMAN_URL: "http://127.0.0.1:1", WINGMAN_CAPABILITY: "c", SESSION_ID: "s", HOME: "/a", PI_CODING_AGENT_DIR: "/a" };
     const saved = { ...process.env };
     try {
-      for (const [policy, hooks] of [[undefined, 0], [E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED, 1]] as const) {
+      for (const policy of [undefined, E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED] as const) {
         process.env = { ...saved, ...trusted };
-        if (policy) process.env[E1_PI_TOOL_POLICY_ENV] = policy;
+        if (policy) Object.assign(process.env, { [E1_PI_TOOL_POLICY_ENV]: policy, [E1_TURN_NONCE_ENV]: newE1TurnNonce() });
         const handlers: string[] = [];
         let tools = 0;
-        flightDeckE1Extension({ registerTool: () => { tools += 1; }, on: (event) => { handlers.push(event); } });
-        expect(handlers).toEqual(hooks ? ["before_provider_request"] : []);
+        flightDeckE1Extension({ registerTool: () => { tools += 1; }, on: (event: string) => { handlers.push(event); } } as any);
+        expect(handlers).toEqual(policy ? ["before_provider_request", "message_end", "tool_execution_end", "agent_settled"] : []);
         expect(tools).toBe(1);
       }
       process.env = { ...saved, ...trusted, [E1_PI_TOOL_POLICY_ENV]: "first_required" };
-      expect(() => flightDeckE1Extension({ registerTool: () => {}, on: () => {} })).toThrow("Invalid E1 Pi tool policy");
+      expect(() => flightDeckE1Extension({ registerTool: () => {}, on: () => {} } as any)).toThrow("Invalid E1 Pi tool policy");
+      // Under the policy, a missing/malformed nonce or an agent dir that is not HOME refuses to load.
+      for (const extra of [{}, { [E1_TURN_NONCE_ENV]: "ab" }, { [E1_TURN_NONCE_ENV]: newE1TurnNonce(), PI_CODING_AGENT_DIR: "/b" }]) {
+        process.env = { ...saved, ...trusted, [E1_PI_TOOL_POLICY_ENV]: E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED, ...extra };
+        expect(() => flightDeckE1Extension({ registerTool: () => {}, on: () => {} } as any)).toThrow("Invalid E1 turn evidence environment");
+      }
     } finally {
       process.env = saved;
     }
@@ -112,17 +126,25 @@ describe.skipIf(!pinnedPiAvailable())("launcher allowlist (pinned Pi available)"
     };
     const argv = ["--mode", "rpc", "--no-themes"];
     expect(Object.keys(buildRestrictedPiLaunch(argv, good).env)).not.toContain(E1_PI_TOOL_POLICY_ENV);
-    const on = buildRestrictedPiLaunch(argv, { ...good, [E1_PI_TOOL_POLICY_ENV]: "first_request_required" });
+    expect(Object.keys(buildRestrictedPiLaunch(argv, good).env)).not.toContain(E1_TURN_NONCE_ENV);
+    const nonce = newE1TurnNonce();
+    const on = buildRestrictedPiLaunch(argv, { ...good, [E1_PI_TOOL_POLICY_ENV]: "first_request_required", [E1_TURN_NONCE_ENV]: nonce });
     expect(on.env[E1_PI_TOOL_POLICY_ENV]).toBe("first_request_required");
+    expect(on.env[E1_TURN_NONCE_ENV]).toBe(nonce);
     for (const bad of ["first_required", "", "first_request_required;x"]) {
-      expect(() => buildRestrictedPiLaunch(argv, { ...good, [E1_PI_TOOL_POLICY_ENV]: bad })).toThrow(RestrictedPiLaunchError);
+      expect(() => buildRestrictedPiLaunch(argv, { ...good, [E1_PI_TOOL_POLICY_ENV]: bad, [E1_TURN_NONCE_ENV]: nonce })).toThrow(RestrictedPiLaunchError);
+    }
+    // Nonce without policy, policy without nonce, and a malformed nonce all refuse (exit-64 class).
+    expect(() => buildRestrictedPiLaunch(argv, { ...good, [E1_TURN_NONCE_ENV]: nonce })).toThrow("Invalid E1 turn nonce");
+    for (const bad of [undefined, "", nonce.slice(1), nonce.toUpperCase(), `${nonce}0`]) {
+      expect(() => buildRestrictedPiLaunch(argv, { ...good, [E1_PI_TOOL_POLICY_ENV]: "first_request_required", [E1_TURN_NONCE_ENV]: bad })).toThrow("Invalid E1 turn nonce");
     }
     expect(on.args).toEqual(buildRestrictedPiLaunch(argv, good).args);
   });
 });
 
 /** Runs one prompt through the production launcher and real Pi against a stub model; returns what the model server saw. */
-async function runRealPi(toolPolicy: "first_request_required" | null, script: (body: any) => "tool" | "answer") {
+async function runRealPi(toolPolicy: "first_request_required" | null, script: (body: any) => "tool" | "answer", preamble = "") {
   const modelRequests: any[] = [];
   let toolCalls = 0;
   const sse = (chunks: unknown[]) => new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -141,6 +163,7 @@ async function runRealPi(toolPolicy: "first_request_required" | null, script: (b
         modelRequests.push(body);
         if (script(body) === "tool") {
           return sse([
+            ...(preamble ? [{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: preamble }, finish_reason: null }] }] : []),
             { ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `call_${modelRequests.length}`, type: "function", function: { name: "flightdeck_thread_read", arguments: JSON.stringify({ limit: 50 }) } }] }, finish_reason: null }] },
             { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }]);
         }
@@ -153,7 +176,8 @@ async function runRealPi(toolPolicy: "first_request_required" | null, script: (b
   const model = { baseUrl: `http://127.0.0.1:${server.port}/v1`, modelId: "probe", ...(toolPolicy ? { toolPolicy } : {}) };
   const agent = prepareE1PiAgentDir(model);
   cleanups.push(agent.cleanup);
-  const env = buildE1PiAcpEnv({ binaries: resolveE1PiBinaries(process.env), agentDir: agent.dir, model, wingmanUrl: `http://127.0.0.1:${server.port}`, capability: "cap", sessionId: "e1-session" });
+  const turnNonce = toolPolicy ? newE1TurnNonce() : undefined;
+  const env = buildE1PiAcpEnv({ binaries: resolveE1PiBinaries(process.env), agentDir: agent.dir, model, wingmanUrl: `http://127.0.0.1:${server.port}`, capability: "cap", sessionId: "e1-session", turnNonce });
   const proc = Bun.spawn([E1_PI_LAUNCHER_PATH, "--mode", "rpc", "--no-themes", "--session", join(agent.dir, "s.jsonl")], { env, cwd: agent.dir, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   proc.stdin.write(JSON.stringify({ id: "2", type: "prompt", message: "What is the code word?" }) + "\n");
   proc.stdin.flush();
@@ -163,7 +187,8 @@ async function runRealPi(toolPolicy: "first_request_required" | null, script: (b
   const decoder = new TextDecoder();
   let buffered = "";
   const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline && !lines.some((l) => l?.type === "agent_end")) {
+  // Turn evidence is written at agent_settled, which Pi emits after agent_end once extension handlers finish.
+  while (Date.now() < deadline && !lines.some((l) => l?.type === "agent_settled")) {
     const chunk = await Promise.race([reader.read(), Bun.sleep(500).then(() => null)]);
     if (!chunk || chunk.done) continue;
     buffered += decoder.decode(chunk.value, { stream: true });
@@ -176,7 +201,7 @@ async function runRealPi(toolPolicy: "first_request_required" | null, script: (b
   }
   proc.kill();
   await proc.exited;
-  return { modelRequests, toolCalls, lines, nonJson };
+  return { modelRequests, toolCalls, lines, nonJson, agentDir: agent.dir, turnNonce };
 }
 
 describe.skipIf(!pinnedPiAvailable())("real Pi 0.83 through the production launcher with the tool policy", () => {
@@ -192,6 +217,21 @@ describe.skipIf(!pinnedPiAvailable())("real Pi 0.83 through the production launc
     expect(JSON.stringify(run.modelRequests[1].messages)).toContain("THREAD-CONTEXT");
     expect(run.lines.some((l) => l?.type === "agent_end")).toBe(true);
     expect(run.nonJson).toEqual([]);
+    // Real Pi wrote the turn evidence: read 2xx, then a normal final stop; no text before the read.
+    const evidence = JSON.parse(readFileSync(join(run.agentDir, E1_TURN_EVIDENCE_FILE), "utf8"));
+    expect(evidence).toMatchObject({ session_id: "e1-session", completed: true, final_stop_reason: "stop", final_tool_calls: 0, pre_read_text: false });
+    expect(evidence.final_seq).toBeGreaterThan(evidence.read_ok_seq);
+    expect(verifyE1TurnEvidence({ dir: run.agentDir, sessionId: "e1-session", nonceHex: run.turnNonce!, replyBody: "final answer" })).toEqual({ ok: true });
+  }, 45_000);
+
+  test("first_request_required: text before the tool call is flagged pre_read_text and MAC-bound with the answer", async () => {
+    const run = await runRealPi("first_request_required", (body) => (body.tool_choice === "required" ? "tool" : "answer"), "Let me look. ");
+    expect(run.toolCalls).toBe(1);
+    const evidence = JSON.parse(readFileSync(join(run.agentDir, E1_TURN_EVIDENCE_FILE), "utf8"));
+    expect(evidence).toMatchObject({ final_stop_reason: "stop", final_tool_calls: 0, pre_read_text: true });
+    const verify = (replyBody: string) => verifyE1TurnEvidence({ dir: run.agentDir, sessionId: "e1-session", nonceHex: run.turnNonce!, replyBody });
+    expect(verify("Let me look. final answer")).toEqual({ ok: true });
+    expect(verify("final answer")).toEqual({ ok: false, reason: "mac" });
   }, 45_000);
 
   test("policy absent: Pi defaults are unchanged (no tool_choice, no temperature) and the model may answer directly", async () => {
@@ -201,5 +241,7 @@ describe.skipIf(!pinnedPiAvailable())("real Pi 0.83 through the production launc
     expect(run.modelRequests[0].temperature).toBeUndefined();
     expect(run.toolCalls).toBe(0);
     expect(run.nonJson).toEqual([]);
+    // Policy absent: no nonce, no evidence file.
+    expect(() => readFileSync(join(run.agentDir, E1_TURN_EVIDENCE_FILE))).toThrow();
   }, 45_000);
 });

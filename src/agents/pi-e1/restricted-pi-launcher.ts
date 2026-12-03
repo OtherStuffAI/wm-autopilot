@@ -12,6 +12,7 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { E1_PI_TOOL_NAMES } from "./e1-pi-tool-contract.ts";
+import { E1_TURN_NONCE_ENV, isE1TurnNonce } from "./e1-turn-evidence.ts";
 
 export const PINNED_PI_VERSION = "0.83.0";
 
@@ -91,6 +92,11 @@ export function buildRestrictedPiLaunch(argv: readonly string[], env: Record<str
   if (toolPolicy !== undefined && toolPolicy !== E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED) {
     throw new RestrictedPiLaunchError("Invalid E1 Pi tool policy");
   }
+  // The per-turn evidence nonce travels only with the policy, in the exact 64-hex format.
+  const turnNonce = env[E1_TURN_NONCE_ENV];
+  if (toolPolicy ? !isE1TurnNonce(turnNonce) : turnNonce !== undefined) {
+    throw new RestrictedPiLaunchError("Invalid E1 turn nonce");
+  }
 
   return {
     command: node,
@@ -121,7 +127,7 @@ export function buildRestrictedPiLaunch(argv: readonly string[], env: Record<str
       WINGMAN_URL: wingmanUrl,
       WINGMAN_CAPABILITY: required(env, "WINGMAN_CAPABILITY"),
       SESSION_ID: required(env, "SESSION_ID"),
-      ...(toolPolicy ? { [E1_PI_TOOL_POLICY_ENV]: toolPolicy } : {}),
+      ...(toolPolicy ? { [E1_PI_TOOL_POLICY_ENV]: toolPolicy, [E1_TURN_NONCE_ENV]: turnNonce! } : {}),
     },
   };
 }
