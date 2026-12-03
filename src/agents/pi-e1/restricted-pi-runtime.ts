@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolvePinnedPiCli } from "./restricted-pi-launcher.ts";
+import { E1_PI_TOOL_POLICY_ENV, E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED, resolvePinnedPiCli } from "./restricted-pi-launcher.ts";
 
 /**
  * Autopilot-side preparation for restricted Pi E1 executor sessions: trusted model config, a private
@@ -18,6 +18,17 @@ export interface E1PiModelConfig {
   modelId: string;
   /** Per-run local inference credential; written only to the private models.json, never argv/logs/prompt. */
   apiKey?: string;
+  /** Isolation-run tool policy from `ENC_ISO_PI_TOOL_POLICY` (see restricted-pi-launcher.ts); absent = Pi defaults. */
+  toolPolicy?: E1PiToolPolicy;
+}
+
+export type E1PiToolPolicy = typeof E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED;
+
+/** Absent or empty is null; only the exact known value is accepted; anything else fails closed (no model call). */
+export function parseE1PiToolPolicy(value: string | undefined): E1PiToolPolicy | null {
+  if (value === undefined || value === "") return null;
+  if (value === E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED) return value;
+  throw new Error("ENC_ISO_PI_TOOL_POLICY is invalid");
 }
 
 export interface E1PiBinaries {
@@ -40,7 +51,8 @@ export function readE1PiModelConfig(env: Record<string, string | undefined>): E1
   const keyFile = env.ENC_ISO_MODEL_KEY_FILE?.trim();
   const apiKey = keyFile ? readFileSync(keyFile, "utf8").trim() : undefined;
   if (keyFile && !apiKey) throw new Error("ENC_ISO_MODEL_KEY_FILE is empty");
-  return { baseUrl: baseUrl.replace(/\/+$/, ""), modelId, ...(apiKey ? { apiKey } : {}) };
+  const toolPolicy = parseE1PiToolPolicy(env.ENC_ISO_PI_TOOL_POLICY);
+  return { baseUrl: baseUrl.replace(/\/+$/, ""), modelId, ...(apiKey ? { apiKey } : {}), ...(toolPolicy ? { toolPolicy } : {}) };
 }
 
 /** Resolves the pinned Pi CLI and runtimes from operator config, falling back to PATH lookups. */
@@ -94,5 +106,6 @@ export function buildE1PiAcpEnv(input: {
     WINGMAN_URL: input.wingmanUrl,
     WINGMAN_CAPABILITY: input.capability,
     SESSION_ID: input.sessionId,
+    ...(input.model.toolPolicy ? { [E1_PI_TOOL_POLICY_ENV]: input.model.toolPolicy } : {}),
   };
 }
