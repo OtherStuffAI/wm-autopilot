@@ -206,14 +206,16 @@ describe.skipIf(!pinnedPiAvailable())("E1 runtime: subscription poll -> restrict
     // Exactly one encrypted write, structural fields only, ciphertext only, no I / notify.
     expect(rt.nstack.state.writes).toHaveLength(1);
     const write = JSON.parse(rt.nstack.state.writes[0]!.bodyText);
-    expect(Object.keys(write).sort()).toEqual(["e1", "expected_policy_generation"]);
+    expect(Object.keys(write).sort()).toEqual(["create_thread", "e1", "expected_policy_generation"]);
+    expect(write.create_thread).toBe(true);
     expect(write.e1.i_event).toBeUndefined();
     expect(rt.nstack.state.writes[0]!.bodyText).not.toContain(CANARY);
     expect(rt.nstack.state.writes[0]!.bodyText).not.toContain(REPLY);
     const manifest = verifyWriteManifestEvent(write.e1.m_event);
     expect(manifest.author_pubkey).toBe(BOT_PK);
     expect(manifest.notify_pubkeys).toEqual([]);
-    expect(manifest.header.thread_mode).toBe("none");
+    expect(manifest.header.thread_mode).toBe("root");
+    expect(manifest.header.thread_uuid).toMatch(/^[0-9a-f-]{36}$/);
     expect(manifest.header.channel_uuid).toBe(message.enc.header.channel_uuid);
     const decrypted = await rt.owner.ownerRing.decryptForWorkspace({
       workspace_uuid: WS_ID, epoch: manifest.header.epoch, containerBytes: decodeBase64Url(write.e1.container_b64url, { fieldName: "c" }),

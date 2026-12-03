@@ -368,7 +368,7 @@ export class WorkspaceE1FlightDeckTools implements WorkspaceE1FlightDeckToolHand
       .map((m) => ["agent", npubToCanonicalHex(m.npub), "explicit_mention", ""]);
 
     const threadId = asString(body.threadId) ?? asString(body.thread_id) ?? ctx.threadId;
-    const createThread = body.createThread === true || body.create_thread === true;
+    const createThread = !threadId || body.createThread === true || body.create_thread === true;
     const recordUuid = randomUuidV4();
     const effectiveThreadUuid = createThread ? randomUuidV4() : (threadId ?? "");
     const threadMode = createThread ? "root" : (threadId ? "reply" : "none");

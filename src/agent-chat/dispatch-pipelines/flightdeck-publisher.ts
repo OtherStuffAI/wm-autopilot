@@ -3319,7 +3319,7 @@ async function publishReadyForReviewChatNotification(
       const result = await createFlightDeckPgChannelMessageFromContext(context, {
         channelId,
         body: replyBody,
-        threadId,
+        ...(existingThreadId ? { threadId: existingThreadId } : { createThread: true }),
         metadata: {
           autopilot_dispatch: true,
           source_message_id: context.eventInput.recordId,
@@ -3408,7 +3408,7 @@ async function publishImplementationReviewIncompleteChatNotification(
       const result = await createFlightDeckPgChannelMessageFromContext(context, {
         channelId,
         body,
-        threadId,
+        ...(existingThreadId ? { threadId: existingThreadId } : { createThread: true }),
         metadata: {
           autopilot_dispatch: true,
           source_message_id: context.eventInput.recordId,

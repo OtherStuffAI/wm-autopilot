@@ -2200,6 +2200,29 @@ describe('dispatch pipeline Flight Deck publisher', () => {
     });
   });
 
+  for (const accepted of [true, false]) {
+    test(`a channel-only review notification starts a canonical thread (accepted=${accepted})`, async () => {
+      const updateTask = createDispatchTaskStateUpdater(buildChatPublisherContext({
+        threadId: null,
+        subscription: {
+          subscriptionId: 'sub-pg-1', workspaceOwnerNpub: 'npub1workspace', sourceAppNpub: 'npub1source',
+          backendBaseUrl: 'https://tower.example.com', workspaceId: 'workspace-pg-1', botNpub: 'npub1bot', wsKeyNpub: null,
+        },
+        runtime: { mode: 'flightdeck_pg', yokeStateDir: null, commandPrefix: null, commands: {}, error: null },
+      }), 'review');
+      await updateTask({
+        workPlan: { taskId: 'pg-task-1', reviewerNpub: 'npub1requester' },
+        workerResult: { reportSummary: 'Implementation result.' },
+        agentResponse: accepted
+          ? { accepted: true, reviewSummary: 'Accepted.', requiredChanges: [], risks: [], confidence: 0.86 }
+          : { done: false, managerSummary: 'Further work remains.', pickups: [{ title: 'Finish', action: 'Complete remaining work.' }] },
+      });
+      expect(pgMessageCreateCalls).toHaveLength(1);
+      expect(pgMessageCreateCalls[0]?.threadId).toBeUndefined();
+      expect(pgMessageCreateCalls[0]?.createThread).toBe(true);
+    });
+  }
+
   test.skip('legacy Yoke ready-for-review chat includes worker result when no document is produced', async () => {
     const updateTask = createDispatchTaskStateUpdater({
       eventInput: {

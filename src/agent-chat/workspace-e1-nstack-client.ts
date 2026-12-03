@@ -240,7 +240,7 @@ export class WorkspaceE1NStackClient implements WorkspaceE1DispatchTransport, Wo
     const { json } = await this.request("POST", `${BASE}/workspaces/${enc(request.workspace_uuid)}/channels/${enc(request.channel_uuid)}/messages`, {
       body: {
         expected_policy_generation: request.expected_policy_generation,
-        ...(request.thread_uuid ? { thread_id: request.thread_uuid } : {}),
+        ...(request.create_thread ? { create_thread: true } : request.thread_uuid ? { thread_id: request.thread_uuid } : {}),
         e1: { m_event: request.e1.m_event, container_b64url: request.e1.container_b64url },
       },
     });

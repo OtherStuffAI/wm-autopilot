@@ -1254,6 +1254,8 @@ export async function createFlightDeckPgChannelMessage(params: {
 }): Promise<FlightDeckPgWriteResult> {
   const path = `/api/v4/flightdeck-pg/workspaces/${encodeURIComponent(params.workspaceId)}/channels/${encodeURIComponent(params.channelId)}/messages`;
   const url = buildFlightDeckPgUrl(params.backendBaseUrl, path);
+  // A channel-only publication starts a conversation; explicit thread routes remain replies.
+  const createThread = params.threadId ? params.createThread : true;
   const body = {
     body: params.body,
     ...(params.mentions?.length ? { mentions: params.mentions } : {}),
@@ -1268,7 +1270,7 @@ export async function createFlightDeckPgChannelMessage(params: {
     }),
     ...(params.selfAddress ? { origin_notification_id: params.selfAddress.originNotificationId } : {}),
     ...(params.threadId ? { thread_id: params.threadId } : {}),
-    ...(params.createThread !== undefined ? { create_thread: params.createThread } : {}),
+    ...(createThread !== undefined ? { create_thread: createThread } : {}),
     ...(params.metadata ? { metadata: params.metadata } : {}),
     ...(params.clientRequestId ? { client_request_id: params.clientRequestId } : {}),
   };

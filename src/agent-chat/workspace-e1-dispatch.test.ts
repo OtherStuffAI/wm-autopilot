@@ -871,8 +871,9 @@ describe("ENC-04/09 local encrypted dispatch, revocation, recovery, receipts, an
       sessionId: encSessionId, action: "chat_reply", body: "Encrypted HTTP reply",
     });
     expect(replyRes.status).toBe(200);
+    expect(storedMessages[0]?.thread_id).toMatch(/^[0-9a-f-]{36}$/);
     const readRes = await callTool("/api/mcp/wingman/flightdeck", "POST", {
-      sessionId: encSessionId, action: "thread_read",
+      sessionId: encSessionId, action: "thread_read", threadId: storedMessages[0]?.thread_id,
     });
     expect(readRes.status).toBe(200);
     const readJson = await readRes.json() as any;

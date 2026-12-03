@@ -53,8 +53,9 @@ export interface E1AuthorityCheckContext {
 export interface E1EncryptedReplyRequest {
   workspace_uuid: string;
   channel_uuid: string;
-  /** Originating thread; empty for a channel-level reply. */
+  /** Existing reply thread, or the new thread UUID signed in a root manifest. */
   thread_uuid: string;
+  create_thread?: boolean;
   expected_policy_generation: number;
   operation_uuid: string;
   record_uuid: string;
@@ -349,7 +350,8 @@ export class WorkspaceE1Dispatcher {
     const replyRecordUuid = randomUuidV4();
     const replyRevisionUuid = randomUuidV4();
     const replyOperationUuid = randomUuidV4();
-    const targetThreadUuid = instruction.thread_uuid;
+    const createThread = !instruction.thread_uuid;
+    const targetThreadUuid = instruction.thread_uuid || randomUuidV4();
     const replyPayloadBytes = encodeMessagePayload({
       body: modelOutput.replyBody,
       mentions: [],
@@ -377,7 +379,7 @@ export class WorkspaceE1Dispatcher {
         scope_uuid: instruction.scope_uuid,
         parent_family: "",
         parent_record_uuid: "",
-        thread_mode: targetThreadUuid ? "reply" : "none",
+        thread_mode: createThread ? "root" : "reply",
         operation: "create",
         notify_pubkeys: [],
         plaintextBase64: Buffer.from(replyPayloadBytes).toString("base64"),
@@ -387,7 +389,7 @@ export class WorkspaceE1Dispatcher {
 
     const clearRequestBody: Record<string, unknown> = {
       expected_policy_generation: expectedPolicyGeneration,
-      ...(targetThreadUuid ? { thread_id: targetThreadUuid } : {}),
+      ...(createThread ? { create_thread: true } : { thread_id: targetThreadUuid }),
       e1: {
         m_event: encryptedReply.m_event,
         container_b64url: encryptedReply.container_b64url,
@@ -399,6 +401,7 @@ export class WorkspaceE1Dispatcher {
       workspace_uuid: instruction.workspace_uuid,
       channel_uuid: instruction.channel_uuid,
       thread_uuid: targetThreadUuid,
+      ...(createThread ? { create_thread: true } : {}),
       expected_policy_generation: expectedPolicyGeneration,
       operation_uuid: replyOperationUuid,
       record_uuid: replyRecordUuid,
