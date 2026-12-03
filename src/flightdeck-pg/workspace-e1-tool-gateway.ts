@@ -28,6 +28,8 @@ export interface WorkspaceE1ToolGatewayDeps {
   createClient?: (context: E1TowerContext) => WorkspaceE1NStackClient;
   /** Opaque per-call tool audit sink (defaults to the server log). */
   audit?: (entry: E1ToolAuditEntry) => void;
+  /** Per-call outcome (action and HTTP status only) for the executor's required-tool proof. */
+  recordToolResult?: (sessionId: string, action: string, status: number) => void;
 }
 
 /**
@@ -118,6 +120,7 @@ export function createWorkspaceE1ToolGateway(deps: WorkspaceE1ToolGatewayDeps): 
         record_count: response.ok ? readEventIds.length : 0,
         records_digest: response.ok && readEventIds.length > 0 ? digestRecordEventIds(readEventIds) : null,
       });
+      deps.recordToolResult?.(ctx.sessionId, action, response.status);
       return response;
     },
   };
