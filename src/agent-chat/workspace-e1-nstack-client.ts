@@ -205,7 +205,7 @@ export class WorkspaceE1NStackClient implements WorkspaceE1DispatchTransport, Wo
   }
 
   /**
-   * Live authority: workspace still encrypted_active at or above the instruction generation, the
+   * Live authority: workspace still encrypted_active at exactly the instruction generation, the
    * author and this bot are current members, and the exact revision is still readable by the bot
    * (NStack enforces live channel/doc/task read ACL on the revisions route).
    */
@@ -213,7 +213,9 @@ export class WorkspaceE1NStackClient implements WorkspaceE1DispatchTransport, Wo
     try {
       const state = await this.getEncryptionState(ctx.workspace_uuid);
       if (state.mode !== "encrypted_active") return false;
-      if (state.policy_generation < toNumber(ctx.policy_generation)) return false;
+      // Exactly the instruction's generation (I[17]): a roll or other policy change after admission refuses a pre-change
+      // instruction; a generation the server has not reached is a rollback. A resend carries the generation it was signed at.
+      if (state.policy_generation !== toNumber(ctx.policy_generation)) return false;
       if (!state.current_member_pubkeys.includes(ctx.author_pubkey) || !state.current_member_pubkeys.includes(ctx.bot_pubkey)) return false;
       const { json } = await this.request("GET", `${BASE}/workspaces/${enc(ctx.workspace_uuid)}/encryption/revisions/${enc(ctx.family)}/${enc(ctx.record_uuid)}`);
       return Array.isArray(json?.revisions) && json.revisions.some((r: any) => r?.revision_write_uuid === ctx.revision_write_uuid);
