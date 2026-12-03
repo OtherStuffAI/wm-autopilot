@@ -14,6 +14,14 @@ import { fileURLToPath } from "node:url";
 import { E1_PI_TOOL_NAMES } from "./e1-pi-tool-contract.ts";
 
 export const PINNED_PI_VERSION = "0.83.0";
+
+/**
+ * Isolation-run tool policy (trusted launcher env only; never model-supplied). Exactly `first_request_required`
+ * makes the reviewed extension require a tool call on the first model request of the turn (temperature 0);
+ * absent keeps today's requests byte-identical; any other value refuses the launch.
+ */
+export const E1_PI_TOOL_POLICY_ENV = "WINGMAN_E1_PI_TOOL_POLICY";
+export const E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED = "first_request_required";
 export const E1_PI_EXTENSION_PATH = fileURLToPath(new URL("./flightdeck-e1-extension.ts", import.meta.url));
 const PI_CLI_SUFFIX = `${sep}@earendil-works${sep}pi-coding-agent${sep}dist${sep}cli.js`;
 const NAME_PATTERN = /^[A-Za-z0-9._:/-]{1,128}$/;
@@ -79,6 +87,10 @@ export function buildRestrictedPiLaunch(argv: readonly string[], env: Record<str
   if (!NAME_PATTERN.test(provider) || !NAME_PATTERN.test(model)) throw new RestrictedPiLaunchError("Invalid Pi provider or model id");
   const wingmanUrl = required(env, "WINGMAN_URL");
   if (!LOOPBACK_URL.test(wingmanUrl)) throw new RestrictedPiLaunchError("WINGMAN_URL must be a loopback Autopilot URL");
+  const toolPolicy = env[E1_PI_TOOL_POLICY_ENV];
+  if (toolPolicy !== undefined && toolPolicy !== E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED) {
+    throw new RestrictedPiLaunchError("Invalid E1 Pi tool policy");
+  }
 
   return {
     command: node,
@@ -109,6 +121,7 @@ export function buildRestrictedPiLaunch(argv: readonly string[], env: Record<str
       WINGMAN_URL: wingmanUrl,
       WINGMAN_CAPABILITY: required(env, "WINGMAN_CAPABILITY"),
       SESSION_ID: required(env, "SESSION_ID"),
+      ...(toolPolicy ? { [E1_PI_TOOL_POLICY_ENV]: toolPolicy } : {}),
     },
   };
 }

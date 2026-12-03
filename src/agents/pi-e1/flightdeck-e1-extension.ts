@@ -8,6 +8,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { E1_PI_TOOLS } from "./e1-pi-tool-contract.ts";
+import { E1_PI_TOOL_POLICY_ENV, E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED } from "./restricted-pi-launcher.ts";
 
 interface ToolTextResult {
   content: Array<{ type: "text"; text: string }>;
@@ -22,6 +23,38 @@ interface MinimalExtensionApi {
     parameters: Record<string, unknown>;
     execute: (toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolTextResult>;
   }): void;
+  on(event: "before_provider_request", handler: (event: { payload: unknown }) => unknown): void;
+}
+
+const FORCED_TOOL = E1_PI_TOOLS[0].name;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** True only for exactly one function tool named like the single E1 tool (never invents or widens tools). */
+function offersOnlyTheE1Tool(tools: unknown): boolean {
+  if (!Array.isArray(tools) || tools.length !== 1 || !isRecord(tools[0])) return false;
+  const fn = tools[0].function;
+  return tools[0].type === "function" && isRecord(fn) && fn.name === FORCED_TOOL;
+}
+
+/** Tool history: a role "tool" result or an assistant message carrying tool_calls. Reads no content. */
+function hasToolHistory(messages: unknown): boolean {
+  if (!Array.isArray(messages)) return false;
+  return messages.some((message) => isRecord(message)
+    && (message.role === "tool" || (message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0)));
+}
+
+/**
+ * `first_request_required` (isolation runs only). Pi sends the payload unchanged if a handler throws, so this is a
+ * total pure function. Only for exactly the E1 tool: the first request of the turn (no tool history) requires a
+ * tool call at temperature 0; later requests only pin temperature 0 (tool choice left to the model). Never touches
+ * model, messages, tools or stream; reads only roles and tool-call presence; logs nothing.
+ */
+export function applyFirstRequestRequired(payload: unknown): unknown {
+  if (!isRecord(payload) || !offersOnlyTheE1Tool(payload.tools)) return payload;
+  return hasToolHistory(payload.messages) ? { ...payload, temperature: 0 } : { ...payload, tool_choice: "required", temperature: 0 };
 }
 
 const LOOPBACK_URL = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):\d{1,5}$/;
@@ -47,6 +80,9 @@ function pickArguments(params: Record<string, unknown>, keys: readonly string[])
 
 export default function flightDeckE1Extension(pi: MinimalExtensionApi): void {
   const env = readTrustedEnv();
+  const toolPolicy = process.env[E1_PI_TOOL_POLICY_ENV];
+  if (toolPolicy !== undefined && toolPolicy !== E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED) throw new Error("Invalid E1 Pi tool policy");
+  if (toolPolicy === E1_PI_TOOL_POLICY_FIRST_REQUEST_REQUIRED) pi.on("before_provider_request", (event) => applyFirstRequestRequired(event?.payload));
   for (const tool of E1_PI_TOOLS) {
     pi.registerTool({
       name: tool.name,
