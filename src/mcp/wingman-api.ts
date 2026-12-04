@@ -77,6 +77,7 @@ import {
 // ---------------------------------------------------------------------------
 
 export interface WingmanMcpApiDependencies {
+  freshAppTools?:(sessionId:string,action:string,body:Record<string,unknown>,request:Request)=>Promise<Response|null>;
   getSession: (sessionId: string) => SessionSnapshot | null;
   listSessions: () => SessionSnapshot[];
   createSession: (
@@ -1415,6 +1416,8 @@ async function handleFlightDeckHelper(
   if (!sessionId) return jsonError("sessionId is required", 400);
   const action = asString(body.action);
   if (!action) return jsonError("action is required", 400);
+  const fresh=await deps.freshAppTools?.(sessionId,action,body,request);
+  if(fresh)return fresh;
   const resolved = resolveFlightDeckMcpContext(deps, sessionId);
   if (resolved instanceof Response) return resolved;
 

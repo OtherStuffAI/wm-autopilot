@@ -1,3 +1,7 @@
+import { AppConsumerEnrollment } from "./ambulando/enrollment";
+import { createFreshAppToolHandler } from "./ambulando/session-tools";
+import { createAppConsumerFoundation } from "./ambulando/server-foundation";
+import { handleAppConsumerRoute } from "./ambulando/host-routes";
 import { createAppDataBindingAuthorizer } from "./signing/app-data-binding";
 import { restrictedHostRouteRefusal } from "./server/e1-restricted-host-routes";
 import { createWorkspaceE1Foundation, createWorkspaceE1Runtime } from "./server/bootstrap/workspace-e1-composition";
@@ -711,6 +715,15 @@ const workspaceSubscriptionManager = new WorkspaceSubscriptionManager({
   dispatchAgentWorkingDirectory: config.agentDispatchWorkingDirectory,
   validateWorkingDirectory: (directory) => ensureDirectory(directory),
 });
+const appConsumerFoundation = createAppConsumerFoundation({
+  databasePath: join(wingmanDataDir, "wingman.db"),
+  subscriptions: workspaceSubscriptionStore,
+  connections: backendConnectionStore,
+  profiles: agentDefinitionStore,
+  installation: () => wingmanInstanceIdentity && config.baseUrlConfigured
+    ? { npub: wingmanInstanceIdentity.npub, endpoint: new URL(config.baseUrl).origin } : null,
+});
+let appConsumerHost: import("./ambulando/host").AppConsumerHost | null = null;
 accessGrantListener = createAccessGrantListener({
   relays: config.connectRelays,
   subscriptionManager: workspaceSubscriptionManager,
@@ -888,7 +901,7 @@ const capabilityBroker = new CapabilityBroker({
   botKeyStore,
   keyVault: brokerKeyVault,
   getInstanceIdentity: () => wingmanInstanceIdentity,
-  getSession: (sessionId) => manager?.getSession(sessionId) ?? workspaceE1.executors.get(sessionId),
+  getSession: (sessionId) => manager?.getSession(sessionId) ?? workspaceE1.executors.get(sessionId) ?? appConsumerFoundation.principals.get(sessionId),
   workspaceE1ProtectedState: workspaceE1.protectedState,
   hasWappLoginAuthority: (input) => hasWappLoginAuthority(input,
     (sessionId) => manager?.getSession(sessionId),
@@ -1027,6 +1040,7 @@ const sharedInstanceAccessEnabled = isSharedInstanceAccessEnabled();
 const documentDirectStore = new DocumentDirectStore();
 
 const wingmanMcpApiHandler = createWingmanMcpApiHandler({
+  freshAppTools:createFreshAppToolHandler({host:()=>appConsumerHost,broker:capabilityBroker,session:id=>manager.getSession(id)??null}),
   getSession: (sid: string) => manager.getSession(sid) ?? workspaceE1.executors.get(sid),
   workspaceE1Tools: workspaceE1Runtime.toolGateway,
   isWorkspaceE1Expected: (workspaceId) => workspaceE1.expectations.isEncryptedExpected(workspaceId),
@@ -2698,6 +2712,24 @@ const sessionDispatchService = new SessionDispatchService(
   (parent, workerSessionId) => snapshotWorkerInboxOrigin(parent, workerSessionId),
 );
 sessionDispatchService.start();
+appConsumerHost = appConsumerFoundation.attach({
+  broker: capabilityBroker,
+  sessions: sessionDispatchService,
+  dispatches: sessionDispatchStore,
+  manager,
+  queue: promptQueueStore,
+  defaultAgent: config.defaultAgent,
+  dataDirectory: wingmanDataDir,
+  signingApproved: value => createAppDataBindingAuthorizer(signingPolicyRegistry)(value.binding, value.profileId),
+  log: (id, error) => { if (error) writeServerLog("ERROR", "[app-consumer]", { subscriptionId: id, code: error }); },
+});
+const appConsumerEnrollment = new AppConsumerEnrollment(
+  backendConnectionStore, agentDefinitionStore, signingPolicyRegistry,
+  appConsumerFoundation.configurations, () => appConsumerHost,
+);
+workspaceSubscriptionManager.setFreshAppRuntime(appConsumerHost);
+appConsumerHost.startup();
+process.once("exit",()=>appConsumerHost?.shutdown());
 const dispatchPipelineRuntime = new DispatchPipelineRuntime({
   pipelineStore,
   getSessionApiContext: () => sessionApiContextRef,
@@ -2814,6 +2846,12 @@ const handleApi = createApiRouteHandler({
     turnStore: getDirectChatTurnStore(),
   },
   sessionDispatchService,
+  appConsumerRoute: (request, url, method, auth) => appConsumerHost
+    ? handleAppConsumerRoute(request, url, method, auth, appConsumerHost, appConsumerFoundation.configurations, {
+        enrollment: appConsumerEnrollment,
+        delegation: (owner, subject, scope) => workspaceDelegationStore.findActiveDelegation(owner, subject, scope),
+        directory: id => agentDefinitionStore.getByAgentId(id)?.workingDirectory ?? null,
+      }) : Promise.resolve(null),
   getRequestIP: (req) => fipsControlPlane.externalRequestPeer(serverRef.current?.requestIP(req) ?? null),
   config: {
     port: config.port,

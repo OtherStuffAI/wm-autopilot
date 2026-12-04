@@ -1,4 +1,5 @@
-import { invalidAppDataSigningUrl, appDataSigningTarget, type AppDataBinding } from "./app-data-binding";
+import { appConsumerNip98Refusal, appConsumerEventRefusal } from "./app-consumer-policy";
+import { invalidAppDataSigningUrl, appDataAuthoritySigningTarget, appDataSigningTarget, type AppDataBinding } from "./app-data-binding";
 import { sessionIdentityBinding } from "./session-identity-binding";
 import { executeSessionProvider } from "../model-providers/provider-session";
 import { learningGrantTagRefusal, splitLearningGrantTags } from "./learning-grant-tag";
@@ -559,6 +560,7 @@ export class CapabilityBroker {
     if (!capability || capability.revokedAtMs !== null || capability.expiresAtMs <= this.now()) return null;
     const session = this.deps.getSession(capability.sessionId);
     if (!session || session.status === "stopped" || session.status === "error" || session.npub !== capability.ownerNpub) return null;
+    if(session.metadata?.role==="app-consumer-service")return null;
     return { sessionId: capability.sessionId, workspaceId: capability.workspaceId ?? null, botPubkeyHex: capability.botPubkeyHex };
   }
 
@@ -871,9 +873,12 @@ export class CapabilityBroker {
       return this.deniedNip98(authorized.capability,
         "Queue capability permits only exact-session list and acknowledgement", { parsed, method });
     }
+    const serviceRefusal=appConsumerNip98Refusal(this.deps.getSession(authorized.capability.sessionId)?.metadata as Record<string,unknown>|undefined,parsed,method);
+    if(serviceRefusal)return this.deniedNip98(authorized.capability,serviceRefusal,{parsed,method});
     const appDataBindings = authorized.capability.policy.appDataBindings ?? [];
     for (const binding of appDataBindings) {
-      if (binding.origin !== parsed.origin || !appDataSigningTarget(binding).pathPrefixes.some(prefix => pathMatchesPrefix(parsed.pathname, prefix))) continue;
+      if (binding.origin !== parsed.origin || !(appDataSigningTarget(binding).pathPrefixes.some(prefix => pathMatchesPrefix(parsed.pathname, prefix))
+        || appDataAuthoritySigningTarget(binding).exactPaths?.some(target => target.path === parsed.pathname))) continue;
       const live = this.deps.getSession(authorized.capability.sessionId);
       if (live?.metadata?.flightdeckWorkspaceId !== binding.workspaceId
         || !this.deps.authorizeAppDataBinding?.(binding, authorized.capability.profileId ?? null)) {
@@ -1159,6 +1164,8 @@ export class CapabilityBroker {
       return this.denied(authorized.capability, "nostr.sign", "Nostr event tags exceed policy", 400);
     }
     const stringTags = tags as string[][];
+    const serviceRefusal=appConsumerEventRefusal(this.deps.getSession(authorized.capability.sessionId)?.metadata as Record<string,unknown>|undefined,kind as number,stringTags);
+    if(serviceRefusal)return this.denied(authorized.capability,"nostr.sign",serviceRefusal);
     const protocolError = reservedEventError(kind as number, content, stringTags);
     if (protocolError) return this.denied(authorized.capability, "nostr.sign", protocolError);
     const tagBytes = stringTags.reduce((total, tag) => total + tag.reduce((size, value) => size + Buffer.byteLength(value), 0), 0);

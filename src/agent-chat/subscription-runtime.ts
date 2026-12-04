@@ -1,3 +1,4 @@
+import { isFreshAppSubscription } from "../ambulando/host-store";
 import { discoverNStackWorkspaces } from "./nstack-discovery";
 import type { E1LegacyGate, WorkspaceE1SubscriptionRuntime } from "./workspace-e1-subscription-runtime";
 import { connectNStackWorkspaces, type NStackWorkspaceConnection } from "./nstack-connect";
@@ -2902,10 +2903,13 @@ export class WorkspaceSubscriptionManager {
     return saved;
   }
 
+  private freshAppRuntime: {stop(subscriptionId:string):void}|null=null;
+  setFreshAppRuntime(runtime:{stop(subscriptionId:string):void}):void{this.freshAppRuntime=runtime;}
+
   async startupReload(): Promise<void> {
     const records = this.store.listStartupCandidates();
     for (const record of records) {
-      if (!this.store.getBySubscriptionId(record.subscriptionId)) continue;
+      if (!this.store.getBySubscriptionId(record.subscriptionId) || isFreshAppSubscription(record)) continue;
       try {
         const botIdentity = await this.resolveStoredBotIdentity(record.botNpub);
         if (!botIdentity) {
@@ -3517,6 +3521,7 @@ export class WorkspaceSubscriptionManager {
     botIdentity: RuntimeBotIdentity,
     options: { signal?: AbortSignal; throwOnRetryable?: boolean } = {},
   ): Promise<WorkspaceSubscriptionRecord> {
+    if(isFreshAppSubscription(record))throw Object.assign(new Error("Fresh app subscriptions use their approved generic runtime; legacy verification is unavailable."),{detailCode:"fresh_app_runtime_required"});
     if (!record.workspaceId) {
       throw Object.assign(new Error('Flight Deck PG workspace id is required.'), { detailCode: 'workspace_id_missing' });
     }
@@ -7001,6 +7006,7 @@ export class WorkspaceSubscriptionManager {
   }
 
   private stopRuntime(subscriptionId: string, removed: boolean): void {
+    this.freshAppRuntime?.stop(subscriptionId);
     this.flightDeckSingleActorFallbackProfiles.delete(subscriptionId);
     this.flightDeckVerifiedLegacyAudience.delete(subscriptionId);
     this.flightDeckPgEventWatchdog.stop(subscriptionId);

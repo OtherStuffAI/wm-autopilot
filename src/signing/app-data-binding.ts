@@ -1,5 +1,11 @@
 import { nip19 } from "nostr-tools";
-import type { Nip98Constraint } from "./capability-broker";
+interface AppDataSigningTarget {
+  origin: string;
+  methods: string[];
+  pathPrefixes: string[];
+  requireBodyHashMethods?: string[];
+  exactPaths?: Array<{ path: string; methods: string[] }>;
+}
 
 /** Operator-approved data namespace; independent of the app carrying chat traffic. */
 export interface AppDataBinding {
@@ -23,7 +29,7 @@ export function validateAppDataBinding(binding: AppDataBinding): AppDataBinding 
   return { workspaceId: binding.workspaceId, appNpub: binding.appNpub, origin: binding.origin };
 }
 
-export function appDataSigningTarget(binding: AppDataBinding): NonNullable<Nip98Constraint["targets"]>[number] {
+export function appDataSigningTarget(binding: AppDataBinding): AppDataSigningTarget {
   const checked = validateAppDataBinding(binding);
   return {
     origin: checked.origin,
@@ -31,6 +37,15 @@ export function appDataSigningTarget(binding: AppDataBinding): NonNullable<Nip98
     pathPrefixes: [`/api/v5/workspaces/${checked.workspaceId}/apps/${checked.appNpub}`],
     requireBodyHashMethods: ["POST", "PUT", "PATCH", "DELETE"],
   };
+}
+
+/** Read-only neutral authority needed to validate app actors; never grants management or installation. */
+export function appDataAuthoritySigningTarget(binding: AppDataBinding): AppDataSigningTarget {
+  const checked = validateAppDataBinding(binding);
+  return { origin: checked.origin, methods: ["GET"], pathPrefixes: [], exactPaths: [
+    { path: `/api/v5/workspaces/${checked.workspaceId}/authority`, methods: ["GET"] },
+    { path: `/api/v5/workspaces/${checked.workspaceId}/capabilities`, methods: ["GET"] },
+  ] };
 }
 
 /** Reject ambiguous wire paths before URL normalization can erase traversal. */

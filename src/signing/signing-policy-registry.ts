@@ -1,4 +1,4 @@
-import { appDataSigningTarget, type AppDataBinding } from "./app-data-binding";
+import { appDataAuthoritySigningTarget, appDataSigningTarget, type AppDataBinding } from "./app-data-binding";
 import {
   type BrokerOperation,
   type Nip98ExtraTagRule,
@@ -226,7 +226,7 @@ export class SigningPolicyRegistry {
         }
         if (!policy.nip98) throw new Error("App Data binding requires NIP-98 signing");
         policy.nip98.targets ??= [];
-        policy.nip98.targets.push(appDataSigningTarget(binding));
+        policy.nip98.targets.push(appDataSigningTarget(binding), appDataAuthoritySigningTarget(binding));
         policy.appDataBindings ??= [];
         policy.appDataBindings.push(clone(binding));
       }

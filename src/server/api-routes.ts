@@ -170,6 +170,7 @@ export interface ApiRoutesContext {
   workspaceE1ControlPlane?: { handle(request: Request, url: URL, method: string, principal: { ownerNpub: string; via: "owner" | "delegated" } | null): Promise<Response | null> };
   workspaceDelegationStore: WorkspaceDelegationStore;
   sessionDispatchService?: SessionDispatchService;
+  appConsumerRoute?: (request: Request, url: URL, method: string, auth: RequestAuthContext) => Promise<Response | null>;
 
   // Stores accessed directly by handleApi
   featureFlagStore: {
@@ -428,6 +429,11 @@ function createResolvedApiRouteHandler(ctx: ApiRoutesContext) {
       return response ?? Response.json({ error: "Not found" }, { status: 404 });
     }
 
+    if (pathname.startsWith("/api/app-consumers/") || /^\/api\/owners\/[^/]+\/app-consumers\//.test(pathname)) {
+      const consumerAuth = await ctx.resolveNip98AuthContext(request, url, authContext);
+      const response = await runWithRequestContext(consumerAuth, () => ctx.appConsumerRoute?.(request, url, method, consumerAuth));
+      return response ?? Response.json({ code: "app_consumer_unavailable" }, { status: 503 });
+    }
     if (pathname.startsWith("/api/session-dispatches")) {
       if (!isLocalhostRequest(request, ctx)) return Response.json({ error: "Forbidden" }, { status: 403 });
       if (!ctx.sessionDispatchService) return Response.json({ error: "session-dispatch-unavailable" }, { status: 503 });

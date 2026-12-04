@@ -4,6 +4,10 @@ import {
 } from "../agents/acp-permission-policy";
 
 export interface SessionMetadata {
+  /** Explicit fresh app binding; distinct from legacy Flight Deck routes. */
+  ambulandoFreshBinding?: import("../app-data/client").AppRuntimeBinding;
+  ambulandoIntentKey?: string;
+  ambulandoSourceMentionId?: string;
   modelProvider?: "tinfoil";
   modelProviderWorkspaceId?: string;
   AGENT: boolean;
@@ -265,6 +269,9 @@ export const normaliseSessionMetadata = (
     nextAction,
     nextActionPayload: nextActionPayload || undefined,
     nextActionTemplate: nextActionTemplate || undefined,
+    ambulandoFreshBinding: normaliseFreshAppBinding(metadata?.ambulandoFreshBinding),
+    ambulandoIntentKey: cleanString(metadata?.ambulandoIntentKey) || undefined,
+    ambulandoSourceMentionId: cleanString(metadata?.ambulandoSourceMentionId) || undefined,
     sessionClass: metadata?.sessionClass === "flightdeck_chat" ? metadata.sessionClass : undefined,
     flightdeckSubscriptionId: cleanString(metadata?.flightdeckSubscriptionId) || undefined,
     flightdeckBackendConnectionId: cleanString(metadata?.flightdeckBackendConnectionId) || undefined,
@@ -390,3 +397,10 @@ export const isAgentManagedByMetadataOrOrigin = (
   metadata: SessionMetadata | null | undefined,
   origin: OriginLike,
 ): boolean => isAgentManagedSession(metadata) || isLegacyAgentOrigin(origin);
+
+function normaliseFreshAppBinding(value: SessionMetadata["ambulandoFreshBinding"]): SessionMetadata["ambulandoFreshBinding"] {
+  if (value === undefined) return undefined;
+  if (!value || value.profile !== "fresh_app" || !value.connectionId || !value.workspaceId || !value.origin || !value.signerNpub
+    || !value.serviceNpub || !value.appNpub || !/^[1-9][0-9]*$/.test(value.manifestVersion) || !/^[a-f0-9]{64}$/.test(value.manifestSha256)) throw new Error("Invalid fresh app session binding");
+  return { ...value };
+}

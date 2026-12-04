@@ -99,6 +99,7 @@ class WorkspaceSubscriptionStore {
         AND workspace_owner_npub = ?3
         AND source_app_npub = ?4
         AND bot_npub = ?5
+        AND (source_app_schema_namespace IS NULL OR source_app_schema_namespace NOT LIKE 'ambulando:fresh_app:v1:%')
         AND (agent_profile_id = ?6 OR (?6 IS NULL AND agent_profile_id IS NULL))
         AND (?7 IS NULL OR tower_service_npub = ?7 OR tower_service_npub IS NULL)
         AND (?8 IS NULL OR workspace_id = ?8 OR workspace_id IS NULL)
@@ -694,7 +695,8 @@ class WorkspaceSubscriptionStore {
           workspace_id,
           workspace_service_npub,
           source_app_npub,
-          bot_npub
+          bot_npub,
+          CASE WHEN source_app_schema_namespace LIKE 'ambulando:fresh_app:v1:%' THEN source_app_schema_namespace ELSE '' END
         );
     `);
   }

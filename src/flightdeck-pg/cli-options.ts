@@ -1,6 +1,7 @@
+import {freshAppCommandOptions} from "../ambulando/cli-options";
 type Flags = Map<string, string | boolean>;
 const common = "help json bot-crypto key session-id url tower-url app-npub workspace";
-const booleanFlags = new Set("help json bot-crypto no-comments no-storage object public confirm all".split(" "));
+const booleanFlags = new Set("help json bot-crypto no-comments no-storage object public confirm all unassign".split(" "));
 // Each command declares only the options it actually consumes.
 const commands: Record<string, string> = {
   context: "", status: "", "workspaces list": "", "workspace show": "", "workspace me": "",
@@ -13,9 +14,12 @@ const commands: Record<string, string> = {
   "workrooms list": "scope channel status limit", "workrooms search": "query scope channel limit", "workroom show": "limit", "workroom events": "limit", "workroom event": "type title body target-type target-ref visibility payload-file", "workroom links": "limit", "workroom link": "link-type target-type target-id external-url label status metadata-file", "workroom approval-request": "repo from-branch to-branch commit preview-url validation title summary reviewer-npub metadata-file", "workroom production-merge-check": "repo to-branch commit", "approvals list": "target-type target-id action status limit", "approval show": "",
   "context-tree list": "scope limit", "context-tree read": "scope", "context-tree path": "scope", "context-tree references": "scope limit", "context-tree reference": "scope reference", "context-tree create": "scope json-file", "context-tree update": "scope json-file", "context-tree link": "scope json-file", "context-tree unlink": "scope reference expected-row-version", "context-tree delete-preview": "scope", "context-tree confirmed-delete": "scope confirmation-token confirm", "context-tree help": "",
 };
+Object.assign(commands,freshAppCommandOptions);
 commands["context-tree delete_preview"] = commands["context-tree delete-preview"]!;
 commands["context-tree confirmed_delete"] = commands["context-tree confirmed-delete"]!;
 const noId = new Set("context|status|workspaces list|scopes list|channels list|threads list|thread create|chat create|chat reply|tasks list|task create|docs list|doc create|files list|file upload|audio create|reactions create|events poll|members list|workrooms list|workrooms search|approvals list|context-tree list|context-tree create|context-tree help".split("|"));
+
+noId.add("task list");
 
 function parseOptions(argv: string[], bodySwitch: boolean): { positionals: string[]; flags: Flags } {
   const flags: Flags = new Map();

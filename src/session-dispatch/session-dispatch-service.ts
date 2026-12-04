@@ -1,3 +1,4 @@
+import type { SessionMetadataInput } from "../sessions/session-metadata";
 import { findNativeTurnFinal, isNativeSdkTransport, isNativeFinalReady } from "../agents/native-sdk-contract";
 import { createHash } from "node:crypto";
 import { inheritWorkerContext } from "./worker-context";
@@ -72,14 +73,25 @@ export class SessionDispatchService {
     this.timer = null;
   }
 
-  async create(input: CreateDispatchInput): Promise<SessionDispatch> {
+  /** Internal app-consumer entry point. HTTP callers cannot supply this trusted context. */
+  async createForApp(input: Omit<CreateDispatchInput, "callbackEnabled" | "callbackSessionId" | "callerSessionId">,
+    authorize: () => Promise<{ ownerNpub: string; metadata: NonNullable<SessionMetadataInput> }>): Promise<SessionDispatch> {
+    const context = await authorize();
+    if (!context.ownerNpub || !context.metadata.agentChatAgentId || !context.metadata.agentChatBotNpub
+      || !context.metadata.flightdeckWorkspaceId) throw new Error("App dispatch requires an approved owned profile and workspace");
+    return this.createInternal({ ...input, callbackEnabled: false, callbackSessionId: null }, context);
+  }
+
+  async create(input: CreateDispatchInput): Promise<SessionDispatch> { return this.createInternal(input); }
+
+  private async createInternal(input: CreateDispatchInput, trusted?: { ownerNpub: string; metadata: NonNullable<SessionMetadataInput> }): Promise<SessionDispatch> {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("prompt is required");
     if (input.callbackEnabled && !input.callbackSessionId) {
       throw new Error("callbackSessionId is required when callbacks are enabled");
     }
     const callback = input.callbackSessionId ? this.requireSession(input.callbackSessionId) : null;
-    const ownerNpub = callback ? resolveSessionOwnerNpub(callback.npub, callback.metadata) : null;
+    const ownerNpub = callback ? resolveSessionOwnerNpub(callback.npub, callback.metadata) : trusted?.ownerNpub ?? null;
     if (callback && input.callerSessionId) {
       const caller = this.requireSession(input.callerSessionId);
       if (!ownerNpub || resolveSessionOwnerNpub(caller.npub, caller.metadata) !== ownerNpub) {
@@ -87,14 +99,14 @@ export class SessionDispatchService {
       }
     }
     const reportingContext = input.reportingContext ?? (callback ? this.inheritReportingContext(callback) : {});
-    const workerContext = inheritWorkerContext(callback, reportingContext, this.validateWorkerContext);
+    const workerContext = trusted ? trusted.metadata : inheritWorkerContext(callback, reportingContext, this.validateWorkerContext);
     const worker = await this.manager.createSession(
       input.agent, input.directory, input.name, { type: "session-dispatch", id: input.callbackSessionId ?? "unmonitored" },
       undefined, ownerNpub ?? undefined,
       { ...workerContext, role: "dispatched-worker", callbackSessionId: input.callbackSessionId ?? undefined },
     );
     const workerOwner = resolveSessionOwnerNpub(worker.npub, worker.metadata);
-    if (callback && workerOwner !== ownerNpub) {
+    if ((callback || trusted) && workerOwner !== ownerNpub) {
       throw new Error("Worker and callback session must have the same owner");
     }
     const queuedAt = new Date().toISOString();

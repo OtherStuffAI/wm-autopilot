@@ -1,3 +1,4 @@
+import { runFreshAppCli } from "../ambulando/cli";
 import { usageText } from "./cli-help.ts";
 import { parseCliMentions, withCliMentions } from "./mentions.ts";
 import { parseFlightDeckOptions } from "./cli-options.ts";
@@ -73,6 +74,13 @@ export async function runFlightDeckPgCli(argv: string[], io: {
       const output = formatOutput(initialContext, flags.has('--json'));
       io.stdout?.(output);
       return { exitCode: 0, stdout: output };
+    }
+    if(initialContext?.transportProfile === "fresh_app") {
+      if(explicitTowerUrl||explicitAppNpub)throw new Error("Fresh sessions require their exact approved binding; backend/app overrides are unavailable");
+      const result=await runFreshAppCli(parsed.positionals,name=>name==="--unassign"&&flags.has(name)?"true":stringFlag(flags,name)??undefined,readTextFile,
+        (action,body)=>callCapabilityBroker('/api/mcp/wingman/flightdeck',{action,...body},{
+          wingmanUrl:Bun.env.WINGMAN_BROKER_URL?.trim()||wingmanUrl||'',sessionId:sessionId!,capabilityToken:Bun.env.WINGMAN_CAPABILITY?.trim()??'',fetch:io.fetchImpl}),initialContext);
+      const output=formatOutput(result,flags.has('--json'));io.stdout?.(output);return {exitCode:0,stdout:output};
     }
     const client = new FlightDeckPgClient(resolveFlightDeckPgConfig({
       towerUrl,
