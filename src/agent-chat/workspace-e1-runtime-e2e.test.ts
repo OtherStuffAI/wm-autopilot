@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bytesToHex, decodeBase64Url, verifyInviteAnchorEvent, verifyWriteManifestEvent } from "../crypto/workspace-e1.ts";
+import { bytesToHex, decodeBase64Url, parseInstructionEvent, verifyInviteAnchorEvent, verifyWriteManifestEvent } from "../crypto/workspace-e1.ts";
 import { restrictedHostRouteRefusal } from "../server/e1-restricted-host-routes";
 import { decodeMessagePayload } from "../crypto/e1-private-payloads.ts";
 import { E1_PI_TOOL_NAMES } from "../agents/pi-e1/e1-pi-tool-contract.ts";
@@ -16,6 +16,7 @@ import { gateMcpCaller } from "../server/mcp-caller-gate";
 import { handleWingmanMcpRoute } from "../server/wingman-mcp-route";
 import { createWorkspaceE1ToolGateway, digestRecordEventIds, type E1ToolAuditEntry } from "../flightdeck-pg/workspace-e1-tool-gateway";
 import { E1ExecutorRegistry, RestrictedPiE1ModelRunner } from "./workspace-e1-executor";
+import { DeterministicE1ModelRunner, E1_DETERMINISTIC_HOLD_FILE, E1_REASONER_DETERMINISTIC } from "./workspace-e1-deterministic-runner";
 import { WorkspaceE1ExecutionStore } from "./workspace-e1-execution-store";
 import { WorkspaceE1ExpectationStore } from "./workspace-e1-expectation-store";
 import { WorkspaceE1PendingInviteStore, type WorkspaceE1PendingInvites } from "./workspace-e1-pending-invite-store";
@@ -113,6 +114,14 @@ interface BuildOptions {
   pendingInvites?: WorkspaceE1PendingInvites;
   /** Trusted subscription origin override for invite origin-binding tests. */
   subscriptionOrigin?: string;
+  /** Isolated qualification: the deterministic reasoner (no model) on the same real executor wiring. */
+  reasoner?: "deterministic";
+  /** Observes each real tool audit entry (e.g. to revoke authority between the read and the reply effect). */
+  onToolAudit?: (entry: E1ToolAuditEntry) => void;
+  /** Collects issued executor capability tokens (to prove revocation after the turn). */
+  capturedTokens?: string[];
+  /** Restart-proof hold file for the deterministic runner. */
+  holdPath?: string;
 }
 
 async function buildRuntime(opts: BuildOptions) {
@@ -164,7 +173,7 @@ async function buildRuntime(opts: BuildOptions) {
   const toolAudits: E1ToolAuditEntry[] = [];
   const toolGateway = createWorkspaceE1ToolGateway({
     custody: broker.workspaceE1Custody, isRegisteredExecutor: (id) => executors.has(id), getSession: (id) => executors.get(id),
-    getRuntimeContext: () => towerContext, audit: (entry) => toolAudits.push(entry),
+    getRuntimeContext: () => towerContext, audit: (entry) => { toolAudits.push(entry); opts.onToolAudit?.(entry); },
     // Same wiring as workspace-e1-composition.ts.
     recordToolResult: (sessionId, action, status) => executors.recordToolResult(sessionId, action, status),
   });
@@ -199,7 +208,11 @@ async function buildRuntime(opts: BuildOptions) {
     pendingInvites,
     custodyInstallAllowed: () => (opts.isolatedHostRefusal?.() ?? null) === null,
     withBotSecretKey: async (_subscription, fn) => await fn(new Uint8Array(BOT_SK)),
-    createModelRunner: (subscription) => opts.runnerFactory?.() ?? new RestrictedPiE1ModelRunner({
+    createModelRunner: (subscription) => opts.runnerFactory?.() ?? (opts.reasoner === "deterministic" ? new DeterministicE1ModelRunner({
+      registry: executors, subscription, wingmanUrl: autopilotUrl, timeoutMs: 20_000, holdPath: opts.holdPath, holdPollMs: 20,
+      issueCapability: (request) => { const issued = broker.issueSessionCapability(request); opts.capturedTokens?.push(issued.token); return issued; },
+      revokeCapability: (sessionId) => { broker.revokeSession(sessionId); },
+    }) : undefined) ?? new RestrictedPiE1ModelRunner({
       registry: executors, subscription,
       resolveModel: () => ({ baseUrl: `${opts.modelUrl}/v1`, modelId: "probe", ...(opts.toolPolicy ? { toolPolicy: opts.toolPolicy } : {}) }),
       resolveBinaries: () => resolveE1PiBinaries(process.env),
@@ -531,6 +544,266 @@ describe.skipIf(!pinnedPiAvailable())("first_request_required: a gateway-recorde
     expectRefused(r);
     expect(r.rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 422 })]);
   }, 60_000);
+});
+
+/** A validly signed owner message in the channel that is not an instruction (e.g. the planted fact reply). */
+function pushOwnerRow(state: any, message: Awaited<ReturnType<typeof createOwnerMentionMessage>>, threadId: string | null = null) {
+  state.messages.push({ id: message.recordUuid, workspace_id: WS_ID, channel_id: CHAN_ID, thread_id: threadId,
+    metadata: { e1: { v: 1, family: "message", m_event: message.mEvent, container_b64url: message.containerB64 } } });
+}
+
+async function decryptOnlyWrite(rt: Awaited<ReturnType<typeof buildRuntime>>) {
+  expect(rt.nstack.state.writes).toHaveLength(1);
+  const write = JSON.parse(rt.nstack.state.writes[0]!.bodyText);
+  const manifest = verifyWriteManifestEvent(write.e1.m_event);
+  expect(manifest.author_pubkey).toBe(BOT_PK);
+  const decrypted = await rt.owner.ownerRing.decryptForWorkspace({
+    workspace_uuid: WS_ID, epoch: manifest.header.epoch, containerBytes: decodeBase64Url(write.e1.container_b64url, { fieldName: "c" }),
+    expectedContentDigest: manifest.content_digest, expectedContext: { ...manifest.header } as any,
+  });
+  return { write, manifest, reply: decodeMessagePayload(decrypted.plaintext) };
+}
+
+/** Each captured executor capability must be dead after the turn (the typed route refuses it). */
+async function expectCapabilitiesRevoked(rt: Awaited<ReturnType<typeof buildRuntime>>, tokens: string[]) {
+  expect(tokens.length).toBeGreaterThan(0);
+  for (const token of tokens) {
+    const res = await fetch(`${rt.autopilotUrl}/api/mcp/wingman/flightdeck`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-wingman-capability-nonce": crypto.randomUUID().replaceAll("-", "") },
+      body: JSON.stringify({ action: "thread_read", sessionId: "e1-exec-any", limit: 1 }),
+    });
+    expect(res.ok).toBe(false);
+  }
+  expect(rt.executors.listStatus()).toEqual([]);
+}
+
+describe(`deterministic reasoner ${E1_REASONER_DETERMINISTIC} (scripted, no model) on the real executor wiring`, () => {
+  const FACT = "Remember this code word: enciso botFact 5a1e9c0d7b3f4e21a6c8d0f2";
+
+  async function setup(extra: Partial<BuildOptions> = {}) {
+    const dataDir = mkdtempSync(join(tmpdir(), "e1-deterministic-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+    const capturedTokens: string[] = [];
+    // No model server exists in these tests: any model call would fail.
+    const rt = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, reasoner: "deterministic", capturedTokens, ...extra });
+    return { rt, capturedTokens, dataDir };
+  }
+
+  test("reads the thread through the real typed route and posts the planted fact (instruction excluded); idempotent", async () => {
+    const { rt, capturedTokens, dataDir } = await setup();
+    const fact = await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds);
+    pushOwnerRow(rt.nstack.state, fact);
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `What is the code word? ${CANARY} @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toEqual({ status: "encrypted", dispatched: 1, skipped: 0 });
+    const { write, manifest, reply } = await decryptOnlyWrite(rt);
+    expect(reply.body).toBe(`[${E1_REASONER_DETERMINISTIC}] Quoted from this thread (scripted, no model):\n${FACT}`);
+    expect(reply.body).not.toContain(CANARY);
+    expect(reply.mentions).toEqual([]);
+    expect(manifest.notify_pubkeys).toEqual([]);
+    expect(write.e1.i_event).toBeUndefined();
+    expect(rt.nstack.state.writes[0]!.bodyText).not.toContain("5a1e9c0d7b3f4e21a6c8d0f2");
+    // Genuine gateway evidence: one thread_read, 200, digest over the signed M ids it returned.
+    expect(rt.toolAudits).toEqual([{
+      sessionId: expect.stringMatching(/^e1-exec-/), execution_id: rt.store.getClaim(WS_ID, question.instructionUuid)!.execution_id,
+      instruction_uuid: question.instructionUuid, action: "thread_read", status: 200, record_count: 2,
+      records_digest: digestRecordEventIds([fact.mEvent.id, question.mEvent.id]),
+    }]);
+    await expectCapabilitiesRevoked(rt, capturedTokens);
+    // Idempotent: a second poll neither re-reads nor re-writes.
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toEqual({ status: "encrypted", dispatched: 0, skipped: 1 });
+    expect(rt.nstack.state.writes).toHaveLength(1);
+    expect(rt.toolAudits).toHaveLength(1);
+    const bytes = scanDir(dataDir);
+    expect(bytes).not.toContain(CANARY);
+    expect(bytes).not.toContain("5a1e9c0d7b3f4e21a6c8d0f2");
+  }, 30_000);
+
+  test("no quotable fact (only the instruction) is invalid with no write", async () => {
+    const { rt, capturedTokens } = await setup();
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Anything? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.store.getInstructionOutcome(WS_ID, question.instructionUuid)).toBe("invalid");
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    expect(rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 200, record_count: 1 })]);
+    await expectCapabilitiesRevoked(rt, capturedTokens);
+  }, 30_000);
+
+  test("a quote over 4 KiB is invalid (never truncated)", async () => {
+    const { rt, capturedTokens } = await setup();
+    pushOwnerRow(rt.nstack.state, await createOwnerMentionMessage(rt.owner.ownerRing, "x".repeat(4097), rt.nowSeconds));
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Long? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.store.getInstructionOutcome(WS_ID, question.instructionUuid)).toBe("invalid");
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    await expectCapabilitiesRevoked(rt, capturedTokens);
+  }, 30_000);
+
+  test("the gateway refusing the read (injected other-thread row, 422) is invalid with no write", async () => {
+    const { rt, capturedTokens } = await setup();
+    pushOwnerRow(rt.nstack.state, await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds));
+    const other = await createOwnerMentionMessage(rt.owner.ownerRing, "Elsewhere", rt.nowSeconds, "dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+    pushOwnerRow(rt.nstack.state, other);
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Code? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.store.getInstructionOutcome(WS_ID, question.instructionUuid)).toBe("invalid");
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    expect(rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 422, record_count: 0, records_digest: null })]);
+    await expectCapabilitiesRevoked(rt, capturedTokens);
+  }, 30_000);
+
+  test("a tampered row (signed M with another message's container) fails the read; no write", async () => {
+    const { rt, capturedTokens } = await setup();
+    const fact = await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds);
+    const decoy = await createOwnerMentionMessage(rt.owner.ownerRing, "Decoy", rt.nowSeconds);
+    rt.nstack.state.messages.push({ id: fact.recordUuid, workspace_id: WS_ID, channel_id: CHAN_ID, thread_id: null,
+      metadata: { e1: { v: 1, family: "message", m_event: fact.mEvent, container_b64url: decoy.containerB64 } } });
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Code? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    expect(rt.store.getInstructionOutcome(WS_ID, question.instructionUuid)).toBe("invalid");
+    expect(rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", record_count: 0, records_digest: null })]);
+    expect(rt.toolAudits[0]!.status).not.toBe(200);
+    await expectCapabilitiesRevoked(rt, capturedTokens);
+  }, 30_000);
+
+  test("a skipped tool (a 200 that never passed the gateway) is invalid: only the gateway's own record admits a reply", async () => {
+    const fake = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ ok: true, encrypted: true, messages: [{ id: "x", author_pubkey: OWNER_PK, body: FACT }] }) });
+    cleanups.push(() => fake.stop(true));
+    let rtRef: Awaited<ReturnType<typeof buildRuntime>> | null = null;
+    const tokens: string[] = [];
+    const { rt } = await setup({
+      runnerFactory: () => new DeterministicE1ModelRunner({
+        registry: rtRef!.executors, subscription: rtRef!.record, wingmanUrl: `http://127.0.0.1:${fake.port}`, timeoutMs: 5_000,
+        issueCapability: (request) => { const issued = rtRef!.broker.issueSessionCapability(request); tokens.push(issued.token); return issued; },
+        revokeCapability: (sessionId) => { rtRef!.broker.revokeSession(sessionId); },
+      }),
+    });
+    rtRef = rt;
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Code? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.store.getInstructionOutcome(WS_ID, question.instructionUuid)).toBe("invalid");
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    expect(rt.toolAudits).toEqual([]);
+    await expectCapabilitiesRevoked(rt, tokens);
+  }, 30_000);
+
+  test("authority revoked before inference, or between the read and the reply effect, yields no write", async () => {
+    let revokeAfterRead = false;
+    const holder: { rt?: Rt } = {};
+    const { rt, capturedTokens } = await setup({ onToolAudit: () => { if (revokeAfterRead) holder.rt!.nstack.state.members = [BOT_PK]; } });
+    holder.rt = rt;
+    pushOwnerRow(rt.nstack.state, await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds));
+    const first = await createOwnerMentionMessage(rt.owner.ownerRing, `Revoked @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, first);
+    rt.nstack.state.members = [BOT_PK];
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.store.getInstructionOutcome(WS_ID, first.instructionUuid)).toBe("authority_lost");
+    expect(rt.toolAudits).toEqual([]);
+
+    rt.nstack.state.members = [OWNER_PK, BOT_PK];
+    rt.nstack.state.instructions = [];
+    const second = await createOwnerMentionMessage(rt.owner.ownerRing, `Late revoke @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, second);
+    revokeAfterRead = true;
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 200 })]);
+    expect(rt.store.getInstructionOutcome(WS_ID, second.instructionUuid)).toBe("authority_lost");
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    await expectCapabilitiesRevoked(rt, capturedTokens);
+  }, 30_000);
+
+  test("a policy change after admission (fence: paused) yields no read and no write", async () => {
+    const { rt } = await setup();
+    pushOwnerRow(rt.nstack.state, await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds));
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Code? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    await fencePolicy(rt);
+    await rt.runtime.poll(rt.record, rt.towerContext);
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    expect(rt.toolAudits).toEqual([]);
+    expect(rt.store.getClaim(WS_ID, question.instructionUuid)?.state).not.toBe("completed");
+  }, 30_000);
+
+  test("hold after the real claim: no read or write while held, same-subscription polls refused in flight; release gives one reply", async () => {
+    const holdDir = mkdtempSync(join(tmpdir(), "e1-det-holddir-"));
+    chmodSync(holdDir, 0o700);
+    cleanups.push(() => rmSync(holdDir, { recursive: true, force: true }));
+    const holdPath = join(holdDir, E1_DETERMINISTIC_HOLD_FILE);
+    writeFileSync(holdPath, "", { mode: 0o600 });
+    chmodSync(holdPath, 0o600);
+    const { rt } = await setup({ holdPath });
+    pushOwnerRow(rt.nstack.state, await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds));
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Code? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+
+    const held = rt.runtime.poll(rt.record, rt.towerContext);
+    const deadline = Date.now() + 10_000;
+    while (!rt.store.getClaim(WS_ID, question.instructionUuid) && Date.now() < deadline) await Bun.sleep(20);
+    const claim = rt.store.getClaim(WS_ID, question.instructionUuid)!;
+    expect(claim).toMatchObject({ state: "claimed", lease_generation: 1 });
+    await Bun.sleep(200);
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toEqual({ status: "refused", reason: "e1_poll_in_flight" });
+    expect(rt.toolAudits).toEqual([]);
+    expect(rt.nstack.state.writes).toHaveLength(0);
+    expect(rt.executors.listStatus()).toEqual([]);
+    expect(rt.store.getClaim(WS_ID, question.instructionUuid)).toMatchObject({ state: "claimed", lease_generation: 1, execution_id: claim.execution_id });
+
+    rmSync(holdPath);
+    expect(await held).toEqual({ status: "encrypted", dispatched: 1, skipped: 0 });
+    expect(rt.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 200, execution_id: claim.execution_id })]);
+    expect((await decryptOnlyWrite(rt)).reply.body).toContain(FACT);
+    expect(rt.store.getClaim(WS_ID, question.instructionUuid)).toMatchObject({ state: "completed", execution_id: claim.execution_id, lease_generation: 1 });
+  }, 30_000);
+
+  test("crash after the claim (exact persisted state) then restart: SAME execution_id, higher lease, exactly one read and one reply", async () => {
+    const { rt, dataDir } = await setup();
+    const fact = await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds);
+    pushOwnerRow(rt.nstack.state, fact);
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Code? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    // The state a process killed after the dispatcher's claim leaves behind: claimed, lease 1, persisted runtime id, no effects.
+    const signed = parseInstructionEvent(question.iEvent);
+    const seeded = rt.store.claimExecution({
+      workspace_uuid: WS_ID, instruction_uuid: question.instructionUuid, operation_uuid: signed.operation_uuid,
+      instruction_event_id: question.iEvent.id, runtime_id: rt.store.getOrCreateRuntimeId(),
+      now_seconds: rt.nowSeconds, expires_seconds: Number(signed.expires_seconds),
+    });
+    expect(seeded.disposition).toBe("claimed");
+    const executionId = rt.store.getClaim(WS_ID, question.instructionUuid)!.execution_id;
+
+    const restarted = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, reasoner: "deterministic", owner: rt.owner });
+    pushOwnerRow(restarted.nstack.state, fact);
+    admitOwnerMessage(restarted.nstack.state, question);
+    restarted.nstack.state.policyEventId = rt.nstack.state.policyEventId;
+    expect(await restarted.runtime.poll(restarted.record, restarted.towerContext)).toEqual({ status: "encrypted", dispatched: 1, skipped: 0 });
+    expect(restarted.store.getClaim(WS_ID, question.instructionUuid)).toMatchObject({ state: "completed", execution_id: executionId, lease_generation: 2 });
+    expect(restarted.toolAudits).toEqual([expect.objectContaining({ action: "thread_read", status: 200, execution_id: executionId })]);
+    expect((await decryptOnlyWrite(restarted)).reply.body).toContain(FACT);
+    expect(await restarted.runtime.poll(restarted.record, restarted.towerContext)).toEqual({ status: "encrypted", dispatched: 0, skipped: 1 });
+    expect(restarted.nstack.state.writes).toHaveLength(1);
+  }, 30_000);
+
+  test("restart after completion: a fresh runtime over the same durable store never re-runs or re-writes", async () => {
+    const { rt, dataDir } = await setup();
+    pushOwnerRow(rt.nstack.state, await createOwnerMentionMessage(rt.owner.ownerRing, FACT, rt.nowSeconds));
+    const question = await createOwnerMentionMessage(rt.owner.ownerRing, `Code? @[PilotBot](mention:agent:${BOT_NPUB})`, rt.nowSeconds);
+    admitOwnerMessage(rt.nstack.state, question);
+    expect(await rt.runtime.poll(rt.record, rt.towerContext)).toMatchObject({ dispatched: 1 });
+    const restarted = await buildRuntime({ modelUrl: "http://127.0.0.1:9", dataDir, reasoner: "deterministic", owner: rt.owner });
+    admitOwnerMessage(restarted.nstack.state, question);
+    restarted.nstack.state.policyEventId = rt.nstack.state.policyEventId;
+    expect(await restarted.runtime.poll(restarted.record, restarted.towerContext)).toEqual({ status: "encrypted", dispatched: 0, skipped: 1 });
+    expect(restarted.nstack.state.writes).toHaveLength(0);
+    expect(restarted.toolAudits).toEqual([]);
+    expect(restarted.store.getClaim(WS_ID, question.instructionUuid)?.state).toBe("completed");
+  }, 30_000);
 });
 
 describe("E1 runtime repairs (7ea re-review)", () => {

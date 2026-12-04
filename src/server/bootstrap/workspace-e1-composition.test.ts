@@ -13,6 +13,8 @@ import {
   createWorkspaceE1Foundation,
   createWorkspaceE1Runtime,
 } from "./workspace-e1-composition";
+import { DeterministicE1ModelRunner } from "../../agent-chat/workspace-e1-deterministic-runner";
+import { RestrictedPiE1ModelRunner } from "../../agent-chat/workspace-e1-executor";
 
 const WS = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OTHER_WS = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -44,6 +46,51 @@ function setup(nativeSessions: any[] = [], env: Record<string, string> = {}) {
   });
   return { dataDir, foundation, broker, runtime, stopped };
 }
+
+describe("workspace E1 executor reasoner selection", () => {
+  const subscription = { workspaceId: WS, managedByNpub: "npub1owner", botNpub: "npub1bot" } as any;
+  const deps = (runtime: any) => runtime.subscriptionRuntime.deps;
+
+  test("deterministic only with the exact value on the restricted host; no model config needed", () => {
+    const { runtime } = setup([], { WINGMAN_E1_RESTRICTED_EXECUTOR_HOST: "1", ENC_ISO_E1_REASONER: "deterministic-thread-fact-v1" });
+    expect(deps(runtime).executorReady()).toBe(true);
+    expect(deps(runtime).createModelRunner(subscription)).toBeInstanceOf(DeterministicE1ModelRunner);
+  });
+
+  test("unknown value, Pi tool policy alongside, or the normal host: executor unavailable and the runner refuses", async () => {
+    const envs: Array<Record<string, string>> = [
+      { WINGMAN_E1_RESTRICTED_EXECUTOR_HOST: "1", ENC_ISO_E1_REASONER: "scripted-v1" },
+      { WINGMAN_E1_RESTRICTED_EXECUTOR_HOST: "1", ENC_ISO_E1_REASONER: "deterministic-thread-fact-v1", ENC_ISO_PI_TOOL_POLICY: "first_request_required" },
+      { ENC_ISO_E1_REASONER: "deterministic-thread-fact-v1" },
+    ];
+    for (const env of envs) {
+      const { runtime } = setup([], env);
+      expect(deps(runtime).executorReady()).toBe(false);
+      const runner = deps(runtime).createModelRunner(subscription);
+      expect(runner).not.toBeInstanceOf(DeterministicE1ModelRunner);
+      expect(runner).not.toBeInstanceOf(RestrictedPiE1ModelRunner);
+      await expect(runner.runInference({} as any)).rejects.toMatchObject({ code: "unsupported_crypto_capability" });
+    }
+  });
+
+  test("the restart-proof hold path is passed only on the isolated test runtime, and only to the deterministic runner", () => {
+    const base = { WINGMAN_E1_RESTRICTED_EXECUTOR_HOST: "1", ENC_ISO_E1_REASONER: "deterministic-thread-fact-v1" };
+    const isolated = setup([], { ...base, WINGMAN_ISOLATED_TEST_RUNTIME: "1" });
+    expect((deps(isolated.runtime).createModelRunner(subscription) as any).deps.holdPath).toBe(join(isolated.foundation.executorRoot, "deterministic-hold"));
+    for (const env of [base, { ...base, WINGMAN_ISOLATED_TEST_RUNTIME: "true" }]) {
+      const { runtime } = setup([], env);
+      expect((deps(runtime).createModelRunner(subscription) as any).deps.holdPath).toBeUndefined();
+    }
+    const pi = setup([], { WINGMAN_E1_RESTRICTED_EXECUTOR_HOST: "1", WINGMAN_ISOLATED_TEST_RUNTIME: "1" });
+    expect((deps(pi.runtime).createModelRunner(subscription) as any).deps.holdPath).toBeUndefined();
+  });
+
+  test("absent: the restricted Pi runner as before (ready only with a model config)", () => {
+    const { runtime } = setup([], { WINGMAN_E1_RESTRICTED_EXECUTOR_HOST: "1" });
+    expect(deps(runtime).executorReady()).toBe(false);
+    expect(deps(runtime).createModelRunner(subscription)).toBeInstanceOf(RestrictedPiE1ModelRunner);
+  });
+});
 
 describe("workspace E1 composition guards", () => {
   test("first mark stops native sessions bound to that workspace and refuses new or rebound ones", () => {

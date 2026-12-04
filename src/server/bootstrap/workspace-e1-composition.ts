@@ -5,6 +5,7 @@ import type { SessionSnapshot } from "../../agents/process-manager";
 import type { BotKeyRecord } from "../../identity/bot-key-store";
 import { readE1PiModelConfig, resolveE1PiBinaries } from "../../agents/pi-e1/restricted-pi-runtime.ts";
 import { E1ExecutorRegistry, RestrictedPiE1ModelRunner, sweepStaleE1PiAgentDirs } from "../../agent-chat/workspace-e1-executor";
+import { DeterministicE1ModelRunner, E1_DETERMINISTIC_HOLD_FILE, parseE1Reasoner, UNAVAILABLE_E1_MODEL_RUNNER } from "../../agent-chat/workspace-e1-deterministic-runner";
 import { WorkspaceE1ExecutionStore } from "../../agent-chat/workspace-e1-execution-store";
 import { WorkspaceE1ExpectationStore } from "../../agent-chat/workspace-e1-expectation-store";
 import { WorkspaceE1PendingInviteStore } from "../../agent-chat/workspace-e1-pending-invite-store";
@@ -133,23 +134,41 @@ export function createWorkspaceE1Runtime(input: {
     custodyInstallAllowed: () => isolatedHostRefusal() === null,
     executorReady: () => {
       if (isolatedHostRefusal()) return false;
+      // Isolated qualification only: the deterministic reasoner (no model) or an unavailable reasoner configuration.
+      const reasoner = parseE1Reasoner(env, restrictedHost);
+      if (reasoner !== "pi") return reasoner === "deterministic";
       try {
         return readE1PiModelConfig(env) !== null && Boolean(resolveE1PiBinaries(env));
       } catch {
         return false;
       }
     },
-    createModelRunner: (subscription) => new RestrictedPiE1ModelRunner({
-      registry: foundation.executors,
-      subscription,
-      resolveModel: () => readE1PiModelConfig(env),
-      resolveBinaries: () => resolveE1PiBinaries(env),
-      piAcpCli: DEFAULT_PI_ACP_CLI,
-      wingmanUrl: input.wingmanUrl,
-      agentDirRoot: foundation.executorRoot,
-      issueCapability: (request) => broker.issueSessionCapability(request),
-      revokeCapability: (sessionId) => { broker.revokeSession(sessionId); },
-    }),
+    createModelRunner: (subscription) => {
+      const reasoner = parseE1Reasoner(env, restrictedHost);
+      if (reasoner === "unavailable") return UNAVAILABLE_E1_MODEL_RUNNER;
+      if (reasoner === "deterministic") {
+        return new DeterministicE1ModelRunner({
+          registry: foundation.executors,
+          subscription,
+          wingmanUrl: input.wingmanUrl,
+          // Restart-proof fixture only on the isolated test runtime (the harness owns the private executor tmpfs).
+          ...(env.WINGMAN_ISOLATED_TEST_RUNTIME === "1" ? { holdPath: join(foundation.executorRoot, E1_DETERMINISTIC_HOLD_FILE) } : {}),
+          issueCapability: (request) => broker.issueSessionCapability(request),
+          revokeCapability: (sessionId) => { broker.revokeSession(sessionId); },
+        });
+      }
+      return new RestrictedPiE1ModelRunner({
+        registry: foundation.executors,
+        subscription,
+        resolveModel: () => readE1PiModelConfig(env),
+        resolveBinaries: () => resolveE1PiBinaries(env),
+        piAcpCli: DEFAULT_PI_ACP_CLI,
+        wingmanUrl: input.wingmanUrl,
+        agentDirRoot: foundation.executorRoot,
+        issueCapability: (request) => broker.issueSessionCapability(request),
+        revokeCapability: (sessionId) => { broker.revokeSession(sessionId); },
+      });
+    },
   });
 
   /** Restricted host: all native sessions refused. Normal mode: only encrypted workspaces are refused. */
