@@ -173,6 +173,7 @@ before imports. Never run those tests against the active host's singleton data.
 Actual core/provider acceptance requires the task-owned fixture source copy and
 the Android owner's exact schema file, through `AMBULANDO_CORE_FIXTURE_SCRIPT`,
 `AMBULANDO_CORE_SCHEMA_PATH`, and optionally `AMBULANDO_CORE_TEST_OBJECTS=1`.
+The dedicated fixture uses an exclusive task lock; run core acceptance sequentially.
 Tests label the simulated process/model boundary; signed core, PostgreSQL, private
 object provider, broker, dispatch store and prompt queue are real.
 

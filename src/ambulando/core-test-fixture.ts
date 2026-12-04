@@ -5,9 +5,9 @@ import {
   nip19,
 } from "nostr-tools";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import {
   AppDataClient,
   type AppRuntimeBinding,
@@ -28,6 +28,20 @@ export async function coreTestFixture() {
     throw new Error(
       "Dedicated fresh-autopilot fixture and exact schema required",
     );
+  const lock = join(dirname(script), ".autopilot-test-lock");
+  try {
+    await mkdir(lock);
+  } catch (error) {
+    if ((error as { code?: string }).code === "EEXIST")
+      throw new Error(
+        "Dedicated core fixture is in use; run acceptance sequentially",
+      );
+    throw error;
+  }
+  await Bun.write(
+    join(lock, "owner.json"),
+    JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+  );
   const ownerKey = generateSecretKey();
   const botKey = generateSecretKey();
   const otherKey = generateSecretKey();
@@ -69,6 +83,7 @@ export async function coreTestFixture() {
     if ((await cleanup.exited) !== 0)
       throw new Error("Owned fixture cleanup failed");
     await rm(root, { recursive: true, force: true });
+    await rm(lock, { recursive: true });
   };
   try {
     for (;;) {
