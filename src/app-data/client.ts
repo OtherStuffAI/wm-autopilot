@@ -258,6 +258,7 @@ export class AppDataClient {
     table: string,
     where: JsonRecord[] = [],
     maxPages = 100,
+    order: JsonRecord[] = [{ column: "id", direction: "asc" }],
   ): Promise<JsonRecord[]> {
     const rows: JsonRecord[] = [];
     let after: string | null = null;
@@ -266,7 +267,7 @@ export class AppDataClient {
     for (let page = 0; page < maxPages; page++) {
       const result = await this.request("POST", `/tables/${table}/query`, {
         where,
-        order: [{ column: "id", direction: "asc" }],
+        order,
         limit: 200,
         after,
       });

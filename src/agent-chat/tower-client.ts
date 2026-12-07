@@ -1095,6 +1095,35 @@ export async function fetchFlightDeckPgChannel(params: {
   return payload.channel ?? payload;
 }
 
+/**
+ * Effective grant bundles of one channel. Tower authorizes this route with `channel.grants.read` (HTTP 403 otherwise),
+ * so a principal without that permission cannot verify the channel's access list.
+ */
+export async function fetchFlightDeckPgChannelGrants(params: {
+  backendConnectionId?: string | null;
+  subscriptionId?: string | null;
+  backendBaseUrl: string;
+  workspaceId: string;
+  channelId: string;
+  appNpub: string;
+  botIdentity: RuntimeBotIdentity;
+  signal?: AbortSignal;
+}): Promise<Record<string, unknown>[]> {
+  const path = `/api/v4/flightdeck-pg/workspaces/${encodeURIComponent(params.workspaceId)}/channels/${encodeURIComponent(params.channelId)}/grants`;
+  const url = buildFlightDeckPgUrl(params.backendBaseUrl, path);
+  const authorization = await signFlightDeckPgBotRequest({ backendConnectionId: params.backendConnectionId, subscriptionId: params.subscriptionId, botIdentity: params.botIdentity, url, method: 'GET' });
+  const response = await fetchPgRequest(params, url, { headers: { Accept: 'application/json', Authorization: authorization, 'x-flightdeck-pg-app-npub': params.appNpub }, signal: params.signal });
+  if (!response.ok) {
+    const error = await parseTowerError(response, 'flightdeck_pg_channel_grants');
+    throw Object.assign(new Error(error.message), error);
+  }
+  const payload = await response.json() as { channel_id?: unknown; grants?: unknown };
+  if (payload.channel_id !== params.channelId || !Array.isArray(payload.grants)) {
+    throw Object.assign(new Error('Channel grants response did not match the requested channel.'), { status: 502, detailCode: 'flightdeck_pg_channel_grants_malformed' });
+  }
+  return payload.grants as Record<string, unknown>[];
+}
+
 function normaliseWorkroomParticipant(value: unknown): WorkroomParticipantMetadata | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const participant = value as Record<string, unknown>;
