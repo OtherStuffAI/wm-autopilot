@@ -61,6 +61,10 @@ export interface TypedInboxServiceDeps {
     agentNpub: string,
     fn: (identity: FlightDeckPgBotIdentity) => Promise<T>,
   ) => Promise<T | null>;
+  /** Every subscription whose workspace may hold a typed Inbox; the Inbox channels the assigned agent can see are discovered from it. */
+  subscriptions?: () => TypedInboxSubscription[];
+  /** Minimum time between channel discovery scans per subscription and agent (default 5 minutes). */
+  discoverIntervalMs?: number;
   /** Enabled local agents that could be assigned this subscription's Inbox (the assigned one is found by grants). */
   candidateAgents?: (subscription: TypedInboxSubscription) => string[];
   /** Minimum time between capture recovery scans per served channel and agent (default 5 minutes). */
@@ -116,6 +120,7 @@ export class TypedInboxService {
   private ticking = false;
   /** Listing every readable capture is a full table scan, so recovery runs at start and then at a slow cadence. */
   private readonly recoveredAt = new Map<string, number>();
+  private readonly discoveredAt = new Map<string, number>();
   private readonly tower: TypedInboxTowerFunctions;
   /** Channels whose owner mention arrived before the capture row did: recovered on the next tick, not after five minutes. */
   private readonly awaitingCapture = new Map<string, number>();
@@ -264,6 +269,48 @@ export class TypedInboxService {
   }
 
   /**
+   * Finds the Inbox channels the agent is assigned to without waiting for a mention. A capture sent before the agent was
+   * assigned, or while Autopilot was away, has no mention to serve, so its channel would otherwise never become a recovery
+   * target. Only channels whose exact grants assign this agent are saved; nothing is written to Tower.
+   */
+  async discover(nowMs = Date.now()): Promise<number> {
+    let saved = 0;
+    for (const subscription of this.deps.subscriptions?.() ?? []) {
+      if (!subscription.workspaceId || !subscription.towerServiceNpub || !subscription.backendConnectionId || !subscription.managedByNpub) continue;
+      for (const agentNpub of new Set(this.deps.candidateAgents?.(subscription) ?? [])) {
+        const key = `${subscription.subscriptionId}:${agentNpub}`;
+        if (nowMs - (this.discoveredAt.get(key) ?? 0) < (this.deps.discoverIntervalMs ?? 300_000)) continue;
+        this.discoveredAt.set(key, nowMs);
+        try {
+          await this.deps.withIdentity(agentNpub, async (identity) => {
+            const backend = createTypedInboxBackend(
+              {
+                backendConnectionId: subscription.backendConnectionId ?? null,
+                subscriptionId: subscription.subscriptionId,
+                backendBaseUrl: subscription.backendBaseUrl,
+                workspaceId: subscription.workspaceId as string,
+                appNpub: subscription.sourceAppNpub,
+                botIdentity: identity,
+              },
+              this.tower,
+            );
+            for (const inbox of await backend.inboxChannels()) {
+              if (inbox.ownerNpub !== subscription.managedByNpub) continue;
+              const { intake } = this.build(subscription, identity, inbox.channelId);
+              if (!(await intake.serves(inbox.channelId))) continue;
+              this.deps.store.saveTypedTarget(this.typedBinding(subscription, agentNpub, inbox.channelId), subscription.subscriptionId);
+              saved++;
+            }
+          });
+        } catch (error) {
+          this.deps.log?.(`typed-inbox discovery failed: ${errorCode(error)}`);
+        }
+      }
+    }
+    return saved;
+  }
+
+  /**
    * Restart/reconnect recovery and drain for every typed Inbox this install has served. Each served channel is
    * offered to every candidate local agent; only the agent that the live grants and binding assign can act.
    */
@@ -271,6 +318,7 @@ export class TypedInboxService {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      await this.discover();
       for (const target of this.deps.store.typedTargets()) {
         const subscription = this.deps.subscription(target.subscriptionId);
         const channelId = target.binding.channelId;

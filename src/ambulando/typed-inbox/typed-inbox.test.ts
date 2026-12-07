@@ -25,6 +25,7 @@ function harness(
     store?: ReturnType<typeof newStore>;
     subscriptionId?: string;
     candidates?: string[];
+    discover?: boolean;
   } = {},
 ) {
   const agent = opts.agent ?? world.agent;
@@ -81,6 +82,8 @@ function harness(
       withIdentity: (npub, fn) =>
         npub === agent.npub ? fn(world.agentIdentity(agent)) : Promise.resolve(null),
       candidateAgents: () => opts.candidates ?? [],
+      subscriptions: () => (opts.discover ? [subscription] : []),
+      discoverIntervalMs: 0,
       tower: world.tower,
       appDataFetch: () => world.fetchFor(agent),
       log: (message) => logs.push(message),
@@ -203,6 +206,35 @@ describe("typed Inbox intake", () => {
     await h.service.tick();
     expect(h.records.length).toBe(1);
     expect(world.writeRequests().every((r) => !/capture_items|capture_selections|capture_handoffs|inbox_bindings/.test(r.path))).toBe(true);
+  });
+
+  test("captures made before the agent was assigned or while Autopilot was away are found without any mention and admitted once", async () => {
+    const world = new TypedWorld();
+    // An unmentioned capture (no Chief of Staff was assigned) already sits in the owner's Inbox; no mention was ever served.
+    const { message, captureId } = world.capture("Think about the partner brief", true, false);
+    world.bind();   // the assignment happens later
+    const h = harness(world, { candidates: [world.agent.npub], discover: true });
+    expect(h.store.typedTargets().length).toBe(0);
+    await h.service.tick();
+    expect(h.store.typedTargets().length).toBe(1);
+    expect(h.records.length).toBe(1);
+    // The original signed source is read, never rewritten, and nothing but producer tables is written; no chat message is posted.
+    expect(world.writeRequests().every((r) => /capture_preparations|capture_proposals|proposal_options|batch/.test(r.path))).toBe(true);
+    expect(world.messages.length).toBe(1); expect(world.messages[0]!.body).toBe("Think about the partner brief"); expect(captureId).toBeTruthy(); expect(message.mentions).toEqual([]);
+    // A second scan does not admit the same capture again.
+    await h.service.tick();
+    expect(h.records.length).toBe(1);
+  });
+
+  test("discovery saves only the Inbox channels this agent is assigned to and never ordinary channels", async () => {
+    const world = new TypedWorld();
+    world.capture();
+    world.bind();
+    world.agentPermissions = ["channel.read", "comment.create"];   // the old two-permission bundle cannot verify the channel
+    const h = harness(world, { candidates: [world.agent.npub], discover: true });
+    expect(await h.service.discover()).toBe(0);
+    expect(h.store.typedTargets().length).toBe(0);
+    expect(world.writeRequests().length).toBe(0);
   });
 
   test("ordinary typed channels and non-owner authors are untouched", async () => {

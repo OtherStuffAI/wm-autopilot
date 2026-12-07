@@ -51,7 +51,12 @@ shape. The core path, its consumer and ordinary typed chat are unchanged.
   `source_message_id` for the capture, `capture_item_id` + `processing_generation` for preparations, `proposal_id` for
   options); active captures are listed with an unfiltered, id-ordered read narrowed client-side, so the recovery scan runs
   at start and then every five minutes while draining runs every 30 seconds.
-* Recovery discovers channels from `ambulando_typed_inbox_targets`, filled by the first owner mention Autopilot serves.
+* Recovery works from `ambulando_typed_inbox_targets`. They are filled by an owner mention Autopilot serves (saved as soon as the
+  channel is verified, even if the capture row is written a moment later) and by `TypedInboxService.discover`, which every
+  five minutes lists the scopes and channels each candidate agent can see (a scope is visible through any readable channel),
+  keeps only Inbox channels owned by the subscription manager whose exact grants assign that agent, and saves them. A capture
+  sent before the agent was assigned, or while Autopilot was away, has no mention to serve, so discovery is what finds it;
+  it is then admitted through the owner-assignment intake without rewriting the owner's signed source and without any chat message.
   A newly assigned agent re-prepares every still-active capture under its own claim; the previous agent's ready proposals
   belong to the previous assignment.
 * Real-engine evidence lives outside the repo (disposable PostgreSQL plus Tower source); the repository tests use a

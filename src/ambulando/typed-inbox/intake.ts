@@ -101,6 +101,24 @@ export class TypedInboxIntake {
     return this.deps.data.client.binding;
   }
 
+  /**
+   * Whether this agent is the one the live grants assign to the channel. A channel this agent merely cannot see, or is not
+   * assigned to, is simply not served; any other failure is reported to the caller.
+   */
+  async serves(channelId: string): Promise<boolean> {
+    try {
+      return (await this.deps.producer.authority(channelId)) !== null;
+    } catch (error) {
+      if (
+        error instanceof AppDataError &&
+        (error.status === 404 ||
+          ["typed_inbox_grants_invalid", "typed_inbox_grants_unverifiable"].includes(error.code))
+      )
+        return false;
+      throw error;
+    }
+  }
+
   /** Offers one verified owner message. Never throws for refusals: the caller suppresses ordinary chat on handled. */
   async offer(source: VerifiedMessageSource): Promise<TypedInboxIntakeResult> {
     const { producer, data, store } = this.deps;

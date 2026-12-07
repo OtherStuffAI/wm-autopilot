@@ -2736,6 +2736,7 @@ const typedInbox = new TypedInboxService({
   dispatches: sessionDispatchStore,
   defaultAgent: config.defaultAgent,
   subscription: (id) => workspaceSubscriptionStore.getBySubscriptionId(id),
+  subscriptions: () => workspaceSubscriptionStore.listAll(),
   profile: (_subscription, agentNpub) => agentDefinitionStore.getByBotNpub(agentNpub),
   candidateAgents: (subscription) => subscription.managedByNpub
     ? agentDefinitionStore.listForManagerNpub(subscription.managedByNpub)

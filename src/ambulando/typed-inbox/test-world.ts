@@ -167,9 +167,9 @@ export class TypedWorld {
   }
 
   /** An owner-signed root capture message plus its `capture_items` row. */
-  capture(text = "Draft the partner comparison for Rick", withRow = true): { message: FlightDeckPgMessage; captureId: string } {
+  capture(text = "Draft the partner comparison for Rick", withRow = true, mention = true): { message: FlightDeckPgMessage; captureId: string } {
     const messageId = randomUUID();
-    const body = `@[Rick](mention:agent:${this.agent.npub}) ${text}`;
+    const body = mention ? `@[Rick](mention:agent:${this.agent.npub}) ${text}` : text;
     const event = finalizeEvent(
       {
         kind: 33358,
@@ -195,7 +195,7 @@ export class TypedWorld {
       row_version: 1,
       created_by_actor_id: this.owner.actorId,
       created_by_actor_npub: this.owner.npub,
-      mentions: [{ type: "agent", npub: this.agent.npub, label: "Rick" }],
+      mentions: mention ? [{ type: "agent", npub: this.agent.npub, label: "Rick" }] : [],
       metadata: {
         agent_instruction_signature: {
           version: 1,
@@ -255,7 +255,17 @@ export class TypedWorld {
       messages: this.messages,
       next_cursor: null,
     })) as unknown as TypedInboxTowerFunctions["fetchMessages"],
+    fetchScopes: (async () => ({
+      scopes: [{ id: "scope-1", name: "Inbox" }],
+      next_cursor: null,
+    })) as unknown as TypedInboxTowerFunctions["fetchScopes"],
+    fetchScopeChannels: (async () => ({
+      channels: [this.channel(), ...this.otherChannels],
+      next_cursor: null,
+    })) as unknown as TypedInboxTowerFunctions["fetchScopeChannels"],
   };
+  /** Ordinary channels listed beside the Inbox. */
+  otherChannels: Row[] = [{ id: "ordinary", workspace_id: this.workspaceId, kind: "channel", name: "General", metadata: {} }];
 
   fetchFor(as: Actor = this.agent): typeof fetch {
     return (async (input: string | URL | Request, init?: RequestInit) => {
