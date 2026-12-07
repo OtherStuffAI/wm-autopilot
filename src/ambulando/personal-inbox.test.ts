@@ -16,6 +16,7 @@ import { AmbulandoMessageConsumer } from "./message-consumer";
 import { AmbulandoSessionDispatch } from "./session-dispatch";
 import type { VerifiedMessageSource } from "./message-source";
 import { AppDataError, type JsonRecord } from "../app-data/client";
+import { nameUuid } from "./stable-id";
 
 const fixturePath = join(import.meta.dir, "fixtures/personal-inbox-contract-v1.json");
 const sharedFixtures = JSON.parse(readFileSync(fixturePath, "utf8"));
@@ -444,7 +445,7 @@ describe("AmbulandoSessionDispatch Personal Inbox structured completion", () => 
     // Lease row still belongs to worker 1 (never overwritten by worker 2!)
     const prep = [...(h.tables.get("capture_preparations")?.values() ?? [])][0]!;
     expect(prep.status).toBe("preparing");
-    expect(prep.attempt_operation_id).toBe("intent-worker-1");
+    expect(prep.attempt_operation_id).toBe(nameUuid("ambulando:inbox:attempt:intent-worker-1"));
     expect(prep.row_version).toBe("1");
 
     // Once worker 1 completes and marks ready, a subsequent duplicate intake returns already-ready without spawning worker 2

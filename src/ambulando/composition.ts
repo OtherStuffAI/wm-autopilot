@@ -92,6 +92,17 @@ export class AmbulandoRuntime {
     );
     const verifySource = (source: VerifiedMessageSource) =>
       this.consumer.verifyRetained(source);
+    // Only the enrolled Inbox channel; the authority still requires it to hold this roster's producer.
+    const verifyAssigned = async (sourceMessageId: string) => {
+      const channelId = options.binding.channelId;
+      if (!channelId) throw new AppDataError("message_source_invalid");
+      const source = await this.personalInbox.assignedCaptureSource(
+        channelId,
+        sourceMessageId,
+      );
+      await this.authority.authorizeSource(source);
+      return source;
+    };
     const activity = (this.activity = new AmbulandoActivityPublisher(
       this.writer,
       this.authority,
@@ -150,8 +161,10 @@ export class AmbulandoRuntime {
           (mentionId) => this.consumer.verify(mentionId),
           (intentKey, source) =>
             this.store.admitRecovered(this.client.binding, intentKey, source),
+          verifyAssigned,
         );
       },
+      (source) => verifyAssigned(source.messageId),
     );
     const authorizeTool = async (channel?: string) => {
       const { producer } = await this.authority.binding();

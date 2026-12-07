@@ -143,6 +143,60 @@ No transport is claimed from preferences or registration metadata. Adding that
 provider/enrollment integration is a scoped follow-up, not a new NStack domain
 API or table.
 
+## Personal Inbox enrollment
+
+`AmbulandoRuntimeAuthority.authorizeSource` accepts a capture only from the channel
+that holds the roster's producer resource. Assigning a Chief of Staff in the app
+grants it read/write on the owner's private Inbox channel and writes
+`inbox_bindings`; it does not enroll a runtime. An agent enrolled on a DM or any
+other channel is refused for Inbox captures (`runtime_source_channel_mismatch`).
+Inbox preparation needs its own owner-approved enrollment on the Inbox channel:
+
+| Step | App (owner) | Autopilot |
+| --- | --- | --- |
+| Assign CoS | Inbox channel grant (read/write), `inbox_bindings` with `runtime_kind: autopilot`, `provisioning_state: active` | none |
+| Enroll on Inbox | channel grant to the agent, producer child resource (`inherit_permissions: ["read"]`, owner-owned, agent read/write/manage), `autopilot_connections`, `workspace_agents` (`binding_revision` > 0, runtime installation/service/endpoint/producer) | enrollment plan/approve with `binding.channelId` = Inbox channel, `rosterId`, the selected manifest profile |
+| Capture | signed kind 33358 root message mentioning the agent, `message_mentions`, `capture_items` | consumer → `AmbulandoSessionDispatch` → claim (`preparing`) → structured proposal → `ready` |
+
+Every preparation write stores `attempt_operation_id` as
+`nameUuid("ambulando:inbox:attempt:" + operation)`, derived from the consumer intent
+key at claim, publish and failure. Intent keys exceed the column's 128 characters.
+
+### Owner-assignment intake
+
+Captures saved while the Inbox was unassigned, or for an earlier agent, carry no
+mention of the current agent. Recovery admits them only through the enrolled
+Inbox subscription (`binding.channelId`), never by scanning other channels, when
+all of these hold under current reads:
+
+* the single live `inbox_bindings` row's `owner_actor_id`, server-stamped
+  `created_by_actor_id` and `updated_by_actor_id` all equal the Inbox channel
+  resource's `owner_actor_id`; `owner_npub` matches that actor; it is `active`,
+  not pinned to another runtime, and assigns this agent (actor and npub);
+* the capture is created by that owner, `active`, and has no selection or handoff;
+* its root message and thread are owner-created, unedited since capture
+  (`row_version` equals `source_row_version`), and carry the original valid
+  kind 33358 signature and tags; nothing is re-signed or rewritten;
+* the source then passes `authorizeSource` (producer channel and instructor).
+
+The source is marked `intake: "inbox_assignment"` and re-verified the same way
+before dispatch and publication. Its intent key is bound to capture, generation,
+assignment revision and agent actor. Missing preparations are matched against the
+current assignment only, so a reassignment prepares earlier Ready or pending
+captures again; an earlier agent loses channel access, its admissions are revoked,
+and publication still checks the live assignment. Captures that mention the
+current agent keep the mention path. Ordinary chat is unchanged.
+
+`src/ambulando/inbox-enrollment-integration.test.ts` checks this against the real
+core with disposable actors. The first test shows a DM enrollment cannot authorize
+an Inbox capture, while an exact Inbox-channel enrollment prepares it to saved
+Ready and replay adds nothing. The second, through `AmbulandoRuntime`, takes an
+unassigned capture to Ready after assignment, fences the first agent on
+reassignment, prepares the earlier Ready and pending captures for the new agent,
+preserves the captures and earlier preparations, and leaves processed work alone.
+Only the model session and its witness are simulated.
+`src/ambulando/inbox-assignment-source.test.ts` covers each refusal.
+
 ## Supported tools and limits
 
 Fresh CLI/MCP supports current thread messages, signed replies, task

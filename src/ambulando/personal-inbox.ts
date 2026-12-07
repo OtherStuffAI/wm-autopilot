@@ -9,7 +9,11 @@ import {
   type JsonRecord,
 } from "../app-data/client";
 import { canonicalJson } from "./canonical-json";
-import { sha256, type VerifiedMessageSource } from "./message-source";
+import {
+  sha256,
+  verifyOwnerSignedSource,
+  type VerifiedMessageSource,
+} from "./message-source";
 import { nameUuid } from "./stable-id";
 import { AmbulandoWriter, rowOperation, type MessageMention } from "./writer";
 
@@ -487,6 +491,14 @@ export class AmbulandoPersonalInboxProducer {
     );
   }
 
+  /**
+   * Consumer intent keys can exceed `attempt_operation_id` (128). Claim, publish and failure all derive
+   * the same bounded id from the caller's operation, so restarts and replays address one attempt.
+   */
+  private attemptId(operationId: string): string {
+    return nameUuid(`ambulando:inbox:attempt:${operationId}`);
+  }
+
   private optionId(proposalId: string, optionKey: string): string {
     return nameUuid(`ambulando:inbox:option:${proposalId}:${optionKey}`);
   }
@@ -613,10 +625,11 @@ export class AmbulandoPersonalInboxProducer {
 
   async claimPreparation(
     ctx: InboxCaptureContext,
-    attemptOperationId: string,
+    operationId: string,
     leaseTtlMs = 10 * 60 * 1000,
     nowMs = Date.now(),
   ): Promise<ClaimPreparationResult> {
+    const attemptOperationId = this.attemptId(operationId);
     const prepId = this.preparationId(ctx);
     const leaseExpiresAt = new Date(nowMs + leaseTtlMs).toISOString();
     let existing: JsonRecord | null = null;
@@ -726,9 +739,10 @@ export class AmbulandoPersonalInboxProducer {
     ctx: InboxCaptureContext,
     source: VerifiedMessageSource,
     rawTerminalOutput: string,
-    attemptOperationId: string,
+    operationId: string,
     verifySource: (source: VerifiedMessageSource) => Promise<void>,
   ): Promise<{ proposalId: string; contentSha256: string; optionCount: number }> {
+    const attemptOperationId = this.attemptId(operationId);
     const parsed = parseStructuredProposalOutput(rawTerminalOutput);
     const proposal = validatePersonalInboxProposal(parsed, {
       captureItemId: ctx.captureItemId,
@@ -907,10 +921,11 @@ export class AmbulandoPersonalInboxProducer {
 
   async markPreparationFailed(
     ctx: InboxCaptureContext,
-    attemptOperationId: string,
+    operationId: string,
     errorCode: string,
     errorMessage: string,
   ): Promise<void> {
+    const attemptOperationId = this.attemptId(operationId);
     const prepId = this.preparationId(ctx);
     let currentPrep: JsonRecord | null = null;
     try {
@@ -951,13 +966,101 @@ export class AmbulandoPersonalInboxProducer {
   }
 
   /**
+   * Admits an owner's original signed capture for the currently assigned agent without a mention of it.
+   * The live binding and the capture must be server-stamped to the Inbox channel resource's actual owner.
+   * Callers must still pass the result through the runtime authority's source check.
+   */
+  async assignedCaptureSource(
+    channelId: string,
+    sourceMessageId: string,
+  ): Promise<VerifiedMessageSource> {
+    const refuse = (): never => {
+      throw new AppDataError("message_source_invalid");
+    };
+    const live = (rows: JsonRecord[]) => rows.filter((r) => r.deleted_at == null);
+    const [bindings, captures, graph, directory] = await Promise.all([
+      this.client.rows("inbox_bindings", [
+        { column: "container_id", op: "eq", value: channelId },
+      ]),
+      this.client.rows("capture_items", [
+        { column: "source_message_id", op: "eq", value: sourceMessageId },
+      ]),
+      this.client.request("GET", "/resources/graph"),
+      this.client.authority(),
+    ]);
+    const binding = live(bindings);
+    const capture = live(captures);
+    if (
+      binding.length !== 1 ||
+      capture.length !== 1 ||
+      graph.workspace_id !== this.client.binding.workspaceId ||
+      graph.app_npub !== this.client.binding.appNpub
+    )
+      refuse();
+    const resources = Array.isArray(graph.resources)
+      ? graph.resources.map(object)
+      : refuse();
+    const b = binding[0]!;
+    const item = capture[0]!;
+    const owner = resources.find((resource) => resource.id === channelId)
+      ?.owner_actor_id;
+    const ownerActor = directory.filter((actor) => actor.actor_id === owner);
+    const assignee = directory.filter(
+      (actor) => actor.actor_id === b.assigned_cos_actor_id,
+    );
+    if (
+      typeof owner !== "string" ||
+      ownerActor.length !== 1 ||
+      b.owner_actor_id !== owner ||
+      b.owner_npub !== ownerActor[0]!.npub ||
+      b.created_by_actor_id !== owner ||
+      b.updated_by_actor_id !== owner ||
+      b.provisioning_state !== "active" ||
+      (b.runtime_kind && b.runtime_kind !== "autopilot") ||
+      assignee.length !== 1 ||
+      assignee[0]!.kind !== "agent" ||
+      assignee[0]!.npub !== this.client.binding.signerNpub ||
+      b.assigned_cos_npub !== this.client.binding.signerNpub ||
+      item.container_id !== channelId ||
+      item.created_by_actor_id !== owner ||
+      item.disposition !== "active" ||
+      item.active_selection_id != null ||
+      item.active_handoff_id != null ||
+      typeof item.source_thread_id !== "string"
+    )
+      refuse();
+    const [message, thread, channel] = await Promise.all([
+      this.client.row("messages", sourceMessageId),
+      this.client.row("threads", String(item.source_thread_id)),
+      this.client.row("channels", channelId),
+    ]);
+    await this.client.guard();
+    if (
+      message.created_by_actor_id !== owner ||
+      message.container_id !== channelId ||
+      message.thread_id !== item.source_thread_id ||
+      decimal(message.row_version) !== decimal(item.source_row_version)
+    )
+      refuse();
+    return verifyOwnerSignedSource(
+      this.client.binding,
+      message,
+      thread,
+      channel,
+      directory,
+    );
+  }
+
+  /**
    * Outage recovery: finds active captures in this channel with no preparation or expired lease
    * so host restarts recover unclaimed captures without losing commitments.
    */
   async findUnclaimedCaptures(
     channelId: string,
     nowMs = Date.now(),
-  ): Promise<Array<{ item: JsonRecord; expiredPrep: JsonRecord | null }>> {
+  ): Promise<
+    Array<{ item: JsonRecord; expiredPrep: JsonRecord | null; binding: JsonRecord }>
+  > {
     let bindings: JsonRecord[];
     try {
       bindings = (
@@ -991,13 +1094,24 @@ export class AmbulandoPersonalInboxProducer {
         { column: "container_id", op: "eq", value: channelId },
       ]),
     ]);
+    // A selected capture (processed, archived or awaiting its handoff) is never prepared again.
     const activeItems = items
-      .filter((r) => r.deleted_at == null && r.disposition === "active")
+      .filter(
+        (r) =>
+          r.deleted_at == null &&
+          r.disposition === "active" &&
+          r.active_selection_id == null &&
+          r.active_handoff_id == null,
+      )
       .sort((a, b) =>
         `${a.captured_at}|${a.id}`.localeCompare(`${b.captured_at}|${b.id}`),
       );
     const livePreps = preps.filter((p) => p.deleted_at == null);
-    const out: Array<{ item: JsonRecord; expiredPrep: JsonRecord | null }> = [];
+    const out: Array<{
+      item: JsonRecord;
+      expiredPrep: JsonRecord | null;
+      binding: JsonRecord;
+    }> = [];
     for (const item of activeItems) {
       const matching = livePreps.find(
         (p) =>
@@ -1007,17 +1121,17 @@ export class AmbulandoPersonalInboxProducer {
           p.assigned_producer_actor_id === binding.assigned_cos_actor_id,
       );
       if (!matching) {
-        out.push({ item, expiredPrep: null });
+        out.push({ item, expiredPrep: null, binding });
         continue;
       }
       if (matching.status === "ready") continue;
       if (matching.status === "expired" || matching.status === "failed") {
-        out.push({ item, expiredPrep: matching });
+        out.push({ item, expiredPrep: matching, binding });
         continue;
       }
       const leaseMs = Date.parse(String(matching.lease_expires_at ?? ""));
       if (!Number.isFinite(leaseMs) || leaseMs <= nowMs) {
-        out.push({ item, expiredPrep: matching });
+        out.push({ item, expiredPrep: matching, binding });
       }
     }
     return out;
@@ -1032,11 +1146,12 @@ export class AmbulandoPersonalInboxProducer {
     channelId: string,
     verifyMention: (mentionId: string) => Promise<VerifiedMessageSource>,
     admitRecovered: (intentKey: string, source: VerifiedMessageSource) => boolean,
+    verifyAssigned?: (sourceMessageId: string) => Promise<VerifiedMessageSource>,
     nowMs = Date.now(),
   ): Promise<number> {
     const unclaimed = await this.findUnclaimedCaptures(channelId, nowMs);
     let admitted = 0;
-    for (const { item, expiredPrep } of unclaimed) {
+    for (const { item, expiredPrep, binding } of unclaimed) {
       if (typeof item.source_message_id !== "string") continue;
       const mentions = (
         await this.client.rows("message_mentions", [
@@ -1049,10 +1164,14 @@ export class AmbulandoPersonalInboxProducer {
           m.mention_kind === "agent" &&
           m.mentioned_npub === this.client.binding.signerNpub,
       );
-      if (!mentions.length || typeof mentions[0]!.id !== "string") continue;
+      // Captured while unassigned or for an earlier agent: the owner's current assignment admits it.
+      const assigned = !mentions.length || typeof mentions[0]!.id !== "string";
+      if (assigned && !verifyAssigned) continue;
       let source: VerifiedMessageSource;
       try {
-        source = await verifyMention(String(mentions[0]!.id));
+        source = assigned
+          ? await verifyAssigned!(item.source_message_id)
+          : await verifyMention(String(mentions[0]!.id));
       } catch (error) {
         if (
           error instanceof AppDataError &&
@@ -1067,7 +1186,9 @@ export class AmbulandoPersonalInboxProducer {
         }
         throw error;
       }
-      const baseKey = `${source.eventId}:${source.rowVersion}:${source.recipientNpub}`;
+      const baseKey = assigned
+        ? `inbox:${item.id}:${decimal(item.processing_generation)}:${decimal(binding.assignment_revision)}:${binding.assigned_cos_actor_id}`
+        : `${source.eventId}:${source.rowVersion}:${source.recipientNpub}`;
       const intentKey = expiredPrep
         ? `${baseKey}:recovery:${decimal(expiredPrep.row_version)}`
         : baseKey;

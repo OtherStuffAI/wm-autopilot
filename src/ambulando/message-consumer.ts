@@ -22,7 +22,18 @@ export class AmbulandoMessageConsumer {
     private readonly onMention?: (mentionId: string) => Promise<void>,
     private readonly onRow?: (table: string, id: string) => Promise<void>,
     private readonly onAfterSync?: () => Promise<void>,
+    /** Re-verifies a source admitted by an owner's Inbox assignment instead of a mention. */
+    private readonly reverifyAssigned?: (
+      source: VerifiedMessageSource,
+    ) => Promise<VerifiedMessageSource>,
   ) {}
+  private async assigned(source: VerifiedMessageSource): Promise<boolean> {
+    if (!this.reverifyAssigned) throw new AppDataError("message_source_invalid");
+    return (
+      JSON.stringify(await this.reverifyAssigned(source)) ===
+      JSON.stringify(source)
+    );
+  }
   private async graph(): Promise<string> {
     const graph = await this.client.request("GET", "/resources/graph");
     if (
@@ -86,6 +97,10 @@ export class AmbulandoMessageConsumer {
   }
   /** Already-admitted work retains its signed original intent through ordinary edits, under current source ACL. */
   async verifyRetained(source: VerifiedMessageSource): Promise<void> {
+    if (source.intake) {
+      if (await this.assigned(source)) return;
+      throw new AppDataError("message_source_invalid");
+    }
     const mentions = await this.client.rows("message_mentions", [
       { column: "message_id", op: "eq", value: source.messageId },
     ]);
@@ -346,15 +361,33 @@ export class AmbulandoMessageConsumer {
       );
       return;
     }
-    const mentions = await this.client.rows("message_mentions", [
-      { column: "message_id", op: "eq", value: admission.source.messageId },
-    ]);
+    const mentions = admission.source.intake
+      ? []
+      : await this.client.rows("message_mentions", [
+          { column: "message_id", op: "eq", value: admission.source.messageId },
+        ]);
     const ids = mentions.filter(
       (row) =>
         row.mentioned_npub === admission.source.recipientNpub &&
         row.deleted_at == null,
     );
     let live = false;
+    if (admission.source.intake) {
+      try {
+        live = await this.assigned(admission.source);
+      } catch (error) {
+        if (
+          !(error instanceof AppDataError) ||
+          (error.status !== 404 &&
+            ![
+              "message_source_invalid",
+              "runtime_instructor_denied",
+              "runtime_source_channel_mismatch",
+            ].includes(error.code))
+        )
+          throw error;
+      }
+    }
     for (const mention of ids) {
       try {
         if (
