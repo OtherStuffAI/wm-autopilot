@@ -190,12 +190,13 @@ async function harness(f: Fixture) {
   }
 
   /** The production composition for one enrolled Inbox subscription. */
-  function runtime(key: Uint8Array, channelId: string, rosterId: string, s: ReturnType<typeof sessions>) {
+  function runtime(key: Uint8Array, channelId: string, rosterId: string, s: ReturnType<typeof sessions>,
+    databasePath = join(f.root, `${randomUUID()}.sqlite`)) {
     const binding = bound(key, channelId);
     return new AmbulandoRuntime({
       binding, currentBinding: () => binding, signer: signer(key), rosterId,
       local: () => ({ ...local(npub(key)), agentType: "codex" as any, directory: f.root }),
-      databasePath: join(f.root, `${randomUUID()}.sqlite`), subscriptionId: `inbox-${rosterId}`,
+      databasePath, subscriptionId: `inbox-${rosterId}`,
       sessions: s.service as any, dispatches: s.dispatches as any, fetchImpl: f.fetchImpl,
       // The simulated session host witnesses its own running session.
       witness: async (record) => ({ sessionId: record.workerSessionId, owned: true, state: "working" }),
@@ -321,7 +322,8 @@ async function harness(f: Fixture) {
       await h.reassign(inboxId, bindingId, first);
       expect(await grants(inboxId)).toEqual([[h.actor(first), true, true, false]]);
       const firstSessions = h.sessions();
-      const firstRuntime = h.runtime(f.botKey, inboxId, firstEnrollment.rosterId, firstSessions);
+      const firstStore = join(f.root, "first-agent.sqlite");
+      const firstRuntime = h.runtime(f.botKey, inboxId, firstEnrollment.rosterId, firstSessions, firstStore);
       await firstRuntime.pollOnce();
       expect(firstSessions.records).toHaveLength(1);
       const recovered = firstSessions.records[0];
@@ -380,7 +382,35 @@ async function harness(f: Fixture) {
       await secondRuntime.pollOnce();
       expect(secondSessions.records).toHaveLength(2);
       expect(await ready("2")).toHaveLength(2);
-      firstRuntime.close(); secondRuntime.close();
+
+      // Back to the first agent, on its original local store where the pending capture's mention was
+      // already admitted: the new assignment still prepares both captures again.
+      firstRuntime.close();
+      const returnEnrollment = await h.enroll(inboxId, first, "first-again");
+      await h.reassign(inboxId, bindingId, first);
+      const returnSessions = h.sessions();
+      const returned = h.runtime(f.botKey, inboxId, returnEnrollment.rosterId, returnSessions, firstStore);
+      await expect(secondRuntime.pollOnce()).rejects.toBeDefined();
+      for (const revision of ["3", "4"]) {
+        const before = returnSessions.records.length;
+        await returned.pollOnce();
+        const fresh = returnSessions.records.slice(before);
+        expect(fresh.map((r) => r.reportingContext.inboxContext.captureItemId).sort())
+          .toEqual([unassigned.captureId, pending.captureId].sort());
+        for (const record of fresh) {
+          expect(record.reportingContext.inboxContext).toMatchObject({ assignmentRevision: revision, assignedCosNpub: first });
+          returnSessions.complete(record);
+        }
+        await returned.pollOnce();
+        expect((await ready(revision)).map((row) => row.status)).toEqual(["ready", "ready"]);
+        // Then a same-agent revision bump (for example re-approval) prepares again for the new revision.
+        if (revision === "3") await h.reassign(inboxId, bindingId, first);
+      }
+      // Earlier Ready preparations stay as they were and never satisfy a later assignment.
+      expect((await ready("2")).map((row) => row.status)).toEqual(["ready", "ready"]);
+      await returned.pollOnce();
+      expect(returnSessions.records).toHaveLength(4);
+      returned.close(); secondRuntime.close();
     } finally {
       await f.stop();
     }

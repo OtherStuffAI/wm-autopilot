@@ -538,7 +538,8 @@ export class AmbulandoPersonalInboxProducer {
     if (binding.assigned_cos_npub !== this.client.binding.signerNpub) {
       throw new AppDataError("inbox_cos_assignment_mismatch");
     }
-    if (binding.runtime_kind && binding.runtime_kind !== "autopilot") {
+    // Only an explicit Autopilot assignment routes here; null (no runtime) and cloud do not.
+    if (binding.runtime_kind !== "autopilot") {
       throw new AppDataError("inbox_runtime_pinned_elsewhere");
     }
 
@@ -761,7 +762,7 @@ export class AmbulandoPersonalInboxProducer {
       liveBinding.assigned_cos_npub !== this.client.binding.signerNpub ||
       liveBinding.assigned_cos_actor_id !== ctx.assignedCosActorId ||
       decimal(liveBinding.assignment_revision) !== ctx.assignmentRevision ||
-      (liveBinding.runtime_kind && liveBinding.runtime_kind !== "autopilot") ||
+      liveBinding.runtime_kind !== "autopilot" ||
       liveCapture.deleted_at != null ||
       liveCapture.disposition !== "active" ||
       decimal(liveCapture.processing_generation) !== ctx.processingGeneration ||
@@ -1016,7 +1017,7 @@ export class AmbulandoPersonalInboxProducer {
       b.created_by_actor_id !== owner ||
       b.updated_by_actor_id !== owner ||
       b.provisioning_state !== "active" ||
-      (b.runtime_kind && b.runtime_kind !== "autopilot") ||
+      b.runtime_kind !== "autopilot" ||
       assignee.length !== 1 ||
       assignee[0]!.kind !== "agent" ||
       assignee[0]!.npub !== this.client.binding.signerNpub ||
@@ -1082,7 +1083,7 @@ export class AmbulandoPersonalInboxProducer {
     if (
       binding.provisioning_state !== "active" ||
       binding.assigned_cos_npub !== this.client.binding.signerNpub ||
-      (binding.runtime_kind && binding.runtime_kind !== "autopilot")
+      binding.runtime_kind !== "autopilot"
     ) {
       return [];
     }
@@ -1186,9 +1187,9 @@ export class AmbulandoPersonalInboxProducer {
         }
         throw error;
       }
-      const baseKey = assigned
-        ? `inbox:${item.id}:${decimal(item.processing_generation)}:${decimal(binding.assignment_revision)}:${binding.assigned_cos_actor_id}`
-        : `${source.eventId}:${source.rowVersion}:${source.recipientNpub}`;
+      // Bound to the current assignment for both paths: a reassignment (including back to an earlier
+      // agent, or a same-agent revision bump) must admit again even if the original mention was handled.
+      const baseKey = `inbox:${item.id}:${decimal(item.processing_generation)}:${decimal(binding.assignment_revision)}:${binding.assigned_cos_actor_id}`;
       const intentKey = expiredPrep
         ? `${baseKey}:recovery:${decimal(expiredPrep.row_version)}`
         : baseKey;

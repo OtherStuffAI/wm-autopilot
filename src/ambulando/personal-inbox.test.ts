@@ -134,7 +134,7 @@ describe("AmbulandoSessionDispatch Personal Inbox structured completion", () => 
   const ownerActorId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const cosActorId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
-  function makeHarness(runtimeKind: "autopilot" | "cloud" = "autopilot") {
+  function makeHarness(runtimeKind: "autopilot" | "cloud" | null = "autopilot") {
     const tables = new Map<string, Map<string, JsonRecord>>();
     const put = (table: string, row: JsonRecord) => {
       let map = tables.get(table);
@@ -377,6 +377,15 @@ describe("AmbulandoSessionDispatch Personal Inbox structured completion", () => 
       "inbox_runtime_pinned_elsewhere",
     );
     expect(h.dispatchRecords).toHaveLength(0);
+  });
+
+  test("an assigned binding without a runtime is never routed to local Autopilot", async () => {
+    const h = makeHarness(null);
+    await expect(h.dispatch.submit("intent-no-runtime", inboxSource)).rejects.toThrow(
+      "inbox_runtime_pinned_elsewhere",
+    );
+    expect(h.dispatchRecords).toHaveLength(0);
+    expect(await h.producer.findUnclaimedCaptures(inboxChannelId)).toEqual([]);
   });
 
   test("stale assignment revision during publish rejects proposal and records failure", async () => {

@@ -67,6 +67,7 @@ describe("owner-assignment Inbox intake", () => {
     ["binding assigns another agent", { binding: { assigned_cos_actor_id: stranger } }],
     ["binding is not active", { binding: { provisioning_state: "unassigned" } }],
     ["binding is pinned to cloud", { binding: { runtime_kind: "cloud" } }],
+    ["binding has no runtime", { binding: { runtime_kind: null } }],
     ["capture already processed", { capture: { disposition: "processed" } }],
     ["capture awaiting its selected handoff", { capture: { active_selection_id: captureId } }],
     ["capture written by someone else", { capture: { created_by_actor_id: stranger } }],

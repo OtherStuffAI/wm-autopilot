@@ -172,7 +172,7 @@ all of these hold under current reads:
 * the single live `inbox_bindings` row's `owner_actor_id`, server-stamped
   `created_by_actor_id` and `updated_by_actor_id` all equal the Inbox channel
   resource's `owner_actor_id`; `owner_npub` matches that actor; it is `active`,
-  not pinned to another runtime, and assigns this agent (actor and npub);
+  has `runtime_kind: "autopilot"`, and assigns this agent (actor and npub);
 * the capture is created by that owner, `active`, and has no selection or handoff;
 * its root message and thread are owner-created, unedited since capture
   (`row_version` equals `source_row_version`), and carry the original valid
@@ -180,8 +180,12 @@ all of these hold under current reads:
 * the source then passes `authorizeSource` (producer channel and instructor).
 
 The source is marked `intake: "inbox_assignment"` and re-verified the same way
-before dispatch and publication. Its intent key is bound to capture, generation,
-assignment revision and agent actor. Missing preparations are matched against the
+before dispatch and publication. Every Inbox recovery admission, whether admitted
+by assignment or by a current mention, uses an intent key bound to capture,
+generation, assignment revision and assigned agent actor, so reassignment back to
+an earlier agent or a same-agent revision bump admits again. Inbox routing requires
+`runtime_kind: "autopilot"`; a binding with no runtime or `cloud` is never handled
+here. Missing preparations are matched against the
 current assignment only, so a reassignment prepares earlier Ready or pending
 captures again; an earlier agent loses channel access, its admissions are revoked,
 and publication still checks the live assignment. Captures that mention the
@@ -193,7 +197,9 @@ an Inbox capture, while an exact Inbox-channel enrollment prepares it to saved
 Ready and replay adds nothing. The second, through `AmbulandoRuntime`, takes an
 unassigned capture to Ready after assignment, fences the first agent on
 reassignment, prepares the earlier Ready and pending captures for the new agent,
-preserves the captures and earlier preparations, and leaves processed work alone.
+does so again on return to the first agent (on its original local store) and after
+a same-agent revision bump, preserves the captures and earlier preparations, and
+leaves processed work alone.
 Only the model session and its witness are simulated.
 `src/ambulando/inbox-assignment-source.test.ts` covers each refusal.
 
