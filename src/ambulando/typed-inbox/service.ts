@@ -43,6 +43,10 @@ export interface TypedInboxSubscription {
   workspaceId?: string | null;
   sourceAppNpub: string;
   managedByNpub: string | null;
+  /** The agent profile this subscription belongs to; discovery scans a subscription only for its own agent. */
+  agentProfileId?: string | null;
+  lifecycleStatus?: string;
+  wsKeyStatus?: string;
 }
 
 export interface TypedInboxServiceDeps {
@@ -63,7 +67,7 @@ export interface TypedInboxServiceDeps {
   ) => Promise<T | null>;
   /** Every subscription whose workspace may hold a typed Inbox; the Inbox channels the assigned agent can see are discovered from it. */
   subscriptions?: () => TypedInboxSubscription[];
-  /** Minimum time between channel discovery scans per subscription and agent (default 5 minutes). */
+  /** Minimum time between channel discovery scans per workspace and agent (default 5 minutes). */
   discoverIntervalMs?: number;
   /** Enabled local agents that could be assigned this subscription's Inbox (the assigned one is found by grants). */
   candidateAgents?: (subscription: TypedInboxSubscription) => string[];
@@ -277,8 +281,16 @@ export class TypedInboxService {
     let saved = 0;
     for (const subscription of this.deps.subscriptions?.() ?? []) {
       if (!subscription.workspaceId || !subscription.towerServiceNpub || !subscription.backendConnectionId || !subscription.managedByNpub) continue;
+      // A stale or disconnected subscription cannot authenticate; scanning it only spends requests.
+      if (subscription.lifecycleStatus !== undefined && subscription.lifecycleStatus !== "active") continue;
+      if (subscription.wsKeyStatus !== undefined && subscription.wsKeyStatus !== "active") continue;
       for (const agentNpub of new Set(this.deps.candidateAgents?.(subscription) ?? [])) {
-        const key = `${subscription.subscriptionId}:${agentNpub}`;
+        // Only the subscription's own agent, only while that agent is enabled and instructed by the workspace manager,
+        // and one scan per workspace and agent however many subscriptions point at it.
+        const profile = this.deps.profile(subscription, agentNpub);
+        if (!profile || !profile.enabled || profile.archived || !profile.instructorNpubs?.includes(subscription.managedByNpub)) continue;
+        if (subscription.agentProfileId && subscription.agentProfileId !== profile.agentId) continue;
+        const key = `${subscription.towerServiceNpub}:${subscription.workspaceId}:${agentNpub}`;
         if (nowMs - (this.discoveredAt.get(key) ?? 0) < (this.deps.discoverIntervalMs ?? 300_000)) continue;
         this.discoveredAt.set(key, nowMs);
         try {

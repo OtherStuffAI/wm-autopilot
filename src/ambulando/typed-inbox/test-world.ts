@@ -244,6 +244,8 @@ export class TypedWorld {
     });
   }
 
+  /** How many times the host listed scopes (one per discovery scan). */
+  scopeScans = 0;
   readonly tower: TypedInboxTowerFunctions = {
     fetchChannel: (async () => this.channel()) as unknown as TypedInboxTowerFunctions["fetchChannel"],
     fetchGrants: (async () => {
@@ -255,10 +257,12 @@ export class TypedWorld {
       messages: this.messages,
       next_cursor: null,
     })) as unknown as TypedInboxTowerFunctions["fetchMessages"],
-    fetchScopes: (async () => ({
+    fetchScopes: (async () => {
+      this.scopeScans++;
+      return {
       scopes: [{ id: "scope-1", name: "Inbox" }],
       next_cursor: null,
-    })) as unknown as TypedInboxTowerFunctions["fetchScopes"],
+    };}) as unknown as TypedInboxTowerFunctions["fetchScopes"],
     fetchScopeChannels: (async () => ({
       channels: [this.channel(), ...this.otherChannels],
       next_cursor: null,

@@ -26,6 +26,9 @@ function harness(
     subscriptionId?: string;
     candidates?: string[];
     discover?: boolean;
+    extraSubscriptions?: Array<Record<string, unknown>>;
+    instructors?: string[];
+    subscriptionExtras?: Record<string, unknown>;
   } = {},
 ) {
   const agent = opts.agent ?? world.agent;
@@ -59,6 +62,7 @@ function harness(
     workspaceId: world.workspaceId,
     sourceAppNpub: world.appNpub,
     managedByNpub: world.owner.npub,
+    ...(opts.subscriptionExtras ?? {}),
   };
   const profile = () =>
     ({
@@ -67,7 +71,7 @@ function harness(
       workingDirectory: "/tmp/inbox",
       enabled: true,
       archived: false,
-      instructorNpubs: [world.owner.npub],
+      instructorNpubs: opts.instructors ?? [world.owner.npub],
       directChat: { sessionAgent: "claude", directory: "/tmp/inbox", enabled: true },
     }) as unknown as AgentDefinitionRecord;
   const logs: string[] = [];
@@ -82,7 +86,7 @@ function harness(
       withIdentity: (npub, fn) =>
         npub === agent.npub ? fn(world.agentIdentity(agent)) : Promise.resolve(null),
       candidateAgents: () => opts.candidates ?? [],
-      subscriptions: () => (opts.discover ? [subscription] : []),
+      subscriptions: () => (opts.discover ? [subscription, ...(opts.extraSubscriptions ?? [])] as unknown as (typeof subscription)[] : []),
       discoverIntervalMs: 0,
       tower: world.tower,
       appDataFetch: () => world.fetchFor(agent),
@@ -235,6 +239,39 @@ describe("typed Inbox intake", () => {
     expect(await h.service.discover()).toBe(0);
     expect(h.store.typedTargets().length).toBe(0);
     expect(world.writeRequests().length).toBe(0);
+  });
+
+  test("discovery is bounded: one scan per workspace and agent, only for active, instructed subscriptions of the agent's own profile", async () => {
+    const world = new TypedWorld();
+    world.capture();
+    world.bind();
+        // Two subscriptions of the same workspace for the same agent cost one scan.
+    const dup = harness(world, { candidates: [world.agent.npub], discover: true, extraSubscriptions: [{ subscriptionId: randomUUID() }] });
+    await dup.service.discover();
+    const single = world.scopeScans;
+    expect(single).toBe(1);
+    const w2 = new TypedWorld();
+    w2.capture();
+    w2.bind();
+    const one = harness(w2, { candidates: [w2.agent.npub], discover: true });
+    await one.service.discover();
+    expect(w2.scopeScans).toBe(single);
+    // Stale subscriptions, another agent's subscription and an agent the manager cannot instruct are never scanned.
+    for (const opts of [
+      { subscriptionExtras: { lifecycleStatus: "locally_disconnected" } },
+      { subscriptionExtras: { wsKeyStatus: "failed" } },
+      { subscriptionExtras: { agentProfileId: "someone-else" } },
+      { instructors: [] as string[] },
+    ]) {
+      const w = new TypedWorld();
+      w.capture();
+      w.bind();
+      const h = harness(w, { candidates: [w.agent.npub], discover: true, ...opts });
+      expect(await h.service.discover()).toBe(0);
+      expect(w.scopeScans).toBe(0);
+      expect(w.requests.length).toBe(0);
+      expect(h.store.typedTargets().length).toBe(0);
+    }
   });
 
   test("ordinary typed channels and non-owner authors are untouched", async () => {
