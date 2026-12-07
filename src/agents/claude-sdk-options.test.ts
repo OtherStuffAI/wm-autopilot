@@ -43,4 +43,11 @@ describe("Claude SDK credentials", () => {
     });
     expect(error.message).toBe("OAuth [redacted]; broker [redacted]; [redacted]");
   });
+
+  test("does not redact author identity values that merely contain 'auth'", () => {
+    const error = sanitizeClaudeSdkError(new Error("chat between Pete Winn and Rick"), {
+      GIT_AUTHOR_NAME: "Pete Winn", GIT_COMMITTER_NAME: "Pete Winn", AUTH_HEADER: "Bearer-x",
+    });
+    expect(error.message).toBe("chat between Pete Winn and Rick");
+  });
 });

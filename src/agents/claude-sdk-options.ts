@@ -53,7 +53,7 @@ export async function buildClaudeSdkOptions(context: AdapterSessionContext, abor
 export function sanitizeClaudeSdkError(error: unknown, env: Record<string, string> = {}): Error {
   let message = error instanceof Error ? error.message : "Claude SDK operation failed";
   for (const [key, value] of Object.entries(env)) {
-    if (value && /token|key|secret|capability|auth/i.test(key)) message = message.split(value).join("[redacted]");
+    if (value && /token|key|secret|capability|auth(?!or)/i.test(key)) message = message.split(value).join("[redacted]");
   }
   message = message.replace(/sk-ant-[\w-]+/g, "[redacted]");
   return new Error(message);
