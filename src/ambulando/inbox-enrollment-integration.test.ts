@@ -307,6 +307,8 @@ async function harness(f: Fixture) {
       const h = await harness(f);
       const first = f.botNpub, second = f.otherNpub;
       const { channelId: inboxId, bindingId } = await h.inbox(null);
+      const grants = async (id: string) => ((await f.owner.request("GET", `/resources/${id}/grants`)).grants as JsonRecord[])
+        .map((g) => [g.principal_id, g.read, g.write, g.manage]);
       const ready = async (assignment: string) => (await h.rows("capture_preparations", inboxId))
         .filter((row) => String(row.assignment_revision) === assignment);
 
@@ -314,9 +316,10 @@ async function harness(f: Fixture) {
       const unassigned = await h.capture(inboxId, "unassigned-capture", null);
       const capturedBefore = await f.owner.row("capture_items", unassigned.captureId);
 
-      // Assign the first agent and enroll it on the Inbox; its runtime recovers the capture.
-      await h.reassign(inboxId, bindingId, first);
+      // As the app does: enroll the chosen agent on the Inbox, then assign it (replacing the grant list).
       const firstEnrollment = await h.enroll(inboxId, first, "first");
+      await h.reassign(inboxId, bindingId, first);
+      expect(await grants(inboxId)).toEqual([[h.actor(first), true, true, false]]);
       const firstSessions = h.sessions();
       const firstRuntime = h.runtime(f.botKey, inboxId, firstEnrollment.rosterId, firstSessions);
       await firstRuntime.pollOnce();
@@ -336,8 +339,10 @@ async function harness(f: Fixture) {
       expect(firstSessions.records).toHaveLength(2);
       expect((await ready("1")).find((row) => row.capture_item_id === pending.captureId)?.status).toBe("preparing");
 
-      // Reassign to the second agent: the first loses the channel and its in-flight run cannot publish.
+      // Enroll then assign the second agent: the first loses the channel and its in-flight run cannot publish.
+      const secondEnrollment = await h.enroll(inboxId, second, "second");
       await h.reassign(inboxId, bindingId, second);
+      expect(await grants(inboxId)).toEqual([[h.actor(second), true, true, false]]);
       firstSessions.complete(firstSessions.records[1]);
       await expect(firstRuntime.pollOnce()).rejects.toBeDefined();
       // Draining revokes the stale admission instead of publishing it.
@@ -345,7 +350,6 @@ async function harness(f: Fixture) {
       expect((await ready("1")).find((row) => row.capture_item_id === pending.captureId)?.status).toBe("preparing");
       expect((await h.rows("capture_proposals", inboxId)).filter((row) => row.created_by_actor_id === h.actor(first))).toHaveLength(1);
 
-      const secondEnrollment = await h.enroll(inboxId, second, "second");
       const secondSessions = h.sessions();
       const secondRuntime = h.runtime(f.otherKey, inboxId, secondEnrollment.rosterId, secondSessions);
       await secondRuntime.pollOnce();
