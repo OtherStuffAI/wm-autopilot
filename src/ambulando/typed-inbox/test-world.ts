@@ -167,7 +167,7 @@ export class TypedWorld {
   }
 
   /** An owner-signed root capture message plus its `capture_items` row. */
-  capture(text = "Draft the partner comparison for Rick"): { message: FlightDeckPgMessage; captureId: string } {
+  capture(text = "Draft the partner comparison for Rick", withRow = true): { message: FlightDeckPgMessage; captureId: string } {
     const messageId = randomUUID();
     const body = `@[Rick](mention:agent:${this.agent.npub}) ${text}`;
     const event = finalizeEvent(
@@ -207,6 +207,13 @@ export class TypedWorld {
     };
     this.messages.push(message);
     const captureId = randomUUID();
+    if (!withRow) return { message, captureId };
+    this.insertCaptureRow(captureId, messageId);
+    return { message, captureId };
+  }
+
+  /** The owner's capture row for an already sent message (written after the message, as the client does). */
+  insertCaptureRow(captureId: string, messageId: string): void {
     this.insertHuman("capture_items", captureId, {
       source_message_id: messageId,
       source_thread_id: messageId,
@@ -220,7 +227,6 @@ export class TypedWorld {
       processed_at: null,
       metadata_json: "{}",
     });
-    return { message, captureId };
   }
 
   /** What the Processing Inbox skill returns for `capture` under the claim's context. */

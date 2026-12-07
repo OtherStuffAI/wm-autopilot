@@ -117,6 +117,8 @@ export class TypedInboxService {
   /** Listing every readable capture is a full table scan, so recovery runs at start and then at a slow cadence. */
   private readonly recoveredAt = new Map<string, number>();
   private readonly tower: TypedInboxTowerFunctions;
+  /** Channels whose owner mention arrived before the capture row did: recovered on the next tick, not after five minutes. */
+  private readonly awaitingCapture = new Map<string, number>();
 
   constructor(private readonly deps: TypedInboxServiceDeps) {
     this.tower = deps.tower ?? defaultTowerFunctions;
@@ -248,6 +250,8 @@ export class TypedInboxService {
         requireMention: true,
       });
       const result = await intake.offer(source);
+      if (result.outcome === "no_active_capture")
+        this.awaitingCapture.set(`${subscription.subscriptionId}:${identity.botNpub}:${channelId}`, Date.now() + 10 * 60_000);
       if (result.outcome === "admitted")
         // Admission is durable; a transient drain failure is retried by the next tick, not reported as a refusal.
         await intake.drain().catch((error) => this.deps.log?.(`typed-inbox drain deferred: ${errorCode(error)}`));
@@ -281,9 +285,12 @@ export class TypedInboxService {
               const { intake } = this.build(subscription, identity, channelId);
               // A reassigned or removed agent cannot recover new work, but must still fence its admitted work.
               const key = `${subscription.subscriptionId}:${agentNpub}:${channelId}`;
+              const awaiting = (this.awaitingCapture.get(key) ?? 0) > Date.now();
+              if (!awaiting) this.awaitingCapture.delete(key);
               const due =
+                awaiting ||
                 Date.now() - (this.recoveredAt.get(key) ?? 0) >=
-                (this.deps.recoverIntervalMs ?? 300_000);
+                  (this.deps.recoverIntervalMs ?? 300_000);
               if (due) {
                 await intake.recover(channelId).catch((error) => {
                   if (!isNotAssigned(error)) throw error;

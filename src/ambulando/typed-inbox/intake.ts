@@ -123,6 +123,9 @@ export class TypedInboxIntake {
     const availability = await data.availability();
     if (!availability.ready)
       return { handled: true, outcome: "not_installed", code: availability.reason };
+    // The owner's capture message is sent before the owner's capture row exists, so a mention can be seen first. Remember
+    // the verified Inbox channel now, otherwise recovery would never find the capture that is written a moment later.
+    store.saveTypedTarget(this.binding, this.deps.subscriptionId);
     let ctx: InboxCaptureContext | null;
     try {
       ctx = await producer.resolveCaptureContext(source);
@@ -136,7 +139,6 @@ export class TypedInboxIntake {
       throw error;
     }
     if (!ctx) return { handled: true, outcome: "no_active_capture" };
-    store.saveTypedTarget(this.binding, this.deps.subscriptionId);
     const admitted = store.admitRecovered(
       this.binding,
       typedInboxIntentKey(ctx),

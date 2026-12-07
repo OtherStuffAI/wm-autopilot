@@ -188,6 +188,23 @@ describe("typed Inbox intake", () => {
     expect(world.requests.some((r) => r.path.includes("message"))).toBe(false);
   });
 
+  test("an owner mention seen before the capture row exists is recovered on the next tick, not after five minutes", async () => {
+    const world = new TypedWorld();
+    world.bind();
+    const h = harness(world);
+    const { message, captureId } = world.capture("Draft the partner comparison for Rick", false);
+    const first = await h.offer(message);
+    expect(first.outcome).toBe("no_active_capture");
+    // The verified Inbox channel is remembered even though nothing could be admitted yet.
+    expect(h.store.typedTargets().length).toBe(1);
+    expect(h.records.length).toBe(0);
+    // The client writes the capture row a moment later; the very next tick (not the five-minute scan) picks it up.
+    world.insertCaptureRow(captureId, message.id as string);
+    await h.service.tick();
+    expect(h.records.length).toBe(1);
+    expect(world.writeRequests().every((r) => !/capture_items|capture_selections|capture_handoffs|inbox_bindings/.test(r.path))).toBe(true);
+  });
+
   test("ordinary typed channels and non-owner authors are untouched", async () => {
     const world = new TypedWorld();
     const { offer } = ready(world);
