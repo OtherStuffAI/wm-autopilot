@@ -27,7 +27,7 @@ describe("Personal Inbox canonical contract & fixtures (org.ambulando.personal-i
     expect(validated.options[0]!.is_recommendation).toBe(true);
     expect(validated.options[2]!.is_chat_handoff).toBe(true);
     expect(validated.content_sha256).toBe(
-      "0dcc32637b47ba481d8e4330bd10479a88180869fa008f838f1a969fca4d6649",
+      "bc43dc297dd81bca1a7c9a6efba7374f433f370305ce388e08657644f45d0298",
     );
     // Re-keyed object must produce identical digest
     const reordered = {

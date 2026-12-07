@@ -4,9 +4,9 @@
   "skill_version": "processing-inbox.v1",
   "canonical_ids": {
     "workspace_id": "11111111-1111-4111-8111-111111111111",
-    "app_npub": "npub1424242424242424242424242424242424242424242424242424qamrcaj",
-    "owner_npub": "npub1hwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwasxw04hu",
-    "cos_npub": "npub1enxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxqn2pktz"
+    "app_npub": "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5",
+    "owner_npub": "npub1nth2h9qdupy4d7xhzyrhd0m7u8klgww7d5jj976p4s8cey7u0rsse6xp3g",
+    "cos_npub": "npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz"
   },
   "valid_proposal": {
     "capture_item_id": "22222222-2222-4222-8222-222222222222",
@@ -40,11 +40,11 @@
         "destination_channel_id": "44444444-4444-4444-8444-444444444444",
         "destination_thread_id": null,
         "destination_label": "Strategy / #strategy",
-        "prepared_body": "@[Rick](mention:agent:npub1enxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxqn2pktz) Please draft a concise Q3 partner comparison document covering pricing, integration effort, and open questions, and link a tracking task if needed.",
+        "prepared_body": "@[Rick](mention:agent:npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz) Please draft a concise Q3 partner comparison document covering pricing, integration effort, and open questions, and link a tracking task if needed.",
         "prepared_mentions": [
           {
             "type": "agent",
-            "npub": "npub1enxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxqn2pktz",
+            "npub": "npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz",
             "label": "Rick"
           }
         ],
@@ -99,11 +99,11 @@
         "destination_channel_id": null,
         "destination_thread_id": null,
         "destination_label": "Chief of Staff DM",
-        "prepared_body": "@[Rick](mention:agent:npub1enxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxqn2pktz) Let's talk through this captured thought from my Inbox: Q3 partner brief.",
+        "prepared_body": "@[Rick](mention:agent:npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz) Let's talk through this captured thought from my Inbox: Q3 partner brief.",
         "prepared_mentions": [
           {
             "type": "agent",
-            "npub": "npub1enxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxqn2pktz",
+            "npub": "npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz",
             "label": "Rick"
           }
         ],
