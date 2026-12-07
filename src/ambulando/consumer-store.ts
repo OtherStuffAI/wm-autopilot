@@ -27,7 +27,8 @@ export class AmbulandoConsumerStore {
       state TEXT NOT NULL CHECK(state IN ('pending','submitting','accepted','completed','revoked','failed')), session_id TEXT,
       PRIMARY KEY(binding,intent_key));
       CREATE TABLE IF NOT EXISTS ambulando_commentary_intents(binding TEXT NOT NULL,event_key TEXT NOT NULL,intent_key TEXT NOT NULL,PRIMARY KEY(binding,event_key));
-      CREATE TABLE IF NOT EXISTS ambulando_write_intents(binding TEXT NOT NULL,intent_key TEXT NOT NULL,fingerprint TEXT NOT NULL,body_json TEXT NOT NULL,PRIMARY KEY(binding,intent_key));`);
+      CREATE TABLE IF NOT EXISTS ambulando_write_intents(binding TEXT NOT NULL,intent_key TEXT NOT NULL,fingerprint TEXT NOT NULL,body_json TEXT NOT NULL,PRIMARY KEY(binding,intent_key));
+      CREATE TABLE IF NOT EXISTS ambulando_typed_inbox_targets(binding TEXT PRIMARY KEY,subscription_id TEXT NOT NULL,binding_json TEXT NOT NULL);`);
   }
   writeIntent(
     binding: AppRuntimeBinding,
@@ -105,6 +106,26 @@ export class AmbulandoConsumerStore {
         "DELETE FROM ambulando_commentary_intents WHERE binding=? AND event_key=? AND intent_key=?",
       )
       .run(bindingKey(binding), eventKey, intentKey);
+  }
+  /** Typed Inbox channels this install has served, so restart recovery can rebuild their clients. */
+  saveTypedTarget(binding: AppRuntimeBinding, subscriptionId: string): void {
+    this.db
+      .query(
+        "INSERT OR REPLACE INTO ambulando_typed_inbox_targets VALUES(?,?,?)",
+      )
+      .run(bindingKey(binding), subscriptionId, JSON.stringify(binding));
+  }
+  typedTargets(): Array<{ subscriptionId: string; binding: AppRuntimeBinding }> {
+    return (
+      this.db
+        .query(
+          "SELECT subscription_id,binding_json FROM ambulando_typed_inbox_targets ORDER BY rowid",
+        )
+        .all() as Array<{ subscription_id: string; binding_json: string }>
+    ).map((row) => ({
+      subscriptionId: row.subscription_id,
+      binding: JSON.parse(row.binding_json) as AppRuntimeBinding,
+    }));
   }
   close(): void {
     this.db.close();

@@ -10,6 +10,9 @@ import { prepareAgentProfileDirectory } from "./agent-profile-directory";
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { nip19, verifyEvent, type Event as NostrEvent } from 'nostr-tools';
+import { getNostrTagValue, isNostrEventLike, verifyFlightDeckPgInstructionSignature } from './instruction-signature';
+import type { TypedInboxService } from '../ambulando/typed-inbox/service';
+import type { TypedInboxIntakeResult } from '../ambulando/typed-inbox/intake';
 import { normaliseNpub } from '../identity/npub-utils';
 import { generateBotKey } from '../identity/bot-key-manager';
 import { createBrokeredAgentIdentity } from '../identity/brokered-agent-identity';
@@ -98,6 +101,7 @@ import {
   parseTowerError,
   registerWorkspaceKeyWithTower,
   type FlightDeckPgEvent,
+  type FlightDeckPgChannel,
   type FlightDeckPgMessage,
   type FlightDeckPgWorkroomContext,
 } from './tower-client';
@@ -287,79 +291,6 @@ async function resolveWorkroomContextForChat(input: {
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-function getNostrTagValue(event: NostrEvent, tagName: string): string | null {
-  const tag = event.tags.find((entry) => entry[0] === tagName);
-  return getOptionalText(tag?.[1]);
-}
-
-function isNostrEventLike(value: unknown): value is NostrEvent {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const candidate = value as Partial<NostrEvent>;
-  return typeof candidate.id === 'string'
-    && typeof candidate.pubkey === 'string'
-    && typeof candidate.created_at === 'number'
-    && typeof candidate.kind === 'number'
-    && Array.isArray(candidate.tags)
-    && typeof candidate.content === 'string'
-    && typeof candidate.sig === 'string';
-}
-
-function verifyFlightDeckPgInstructionSignature(input: {
-  signature: unknown;
-  body: string;
-  actorNpub: string | null;
-  workspaceId: string | null;
-  channelId: string | null;
-  threadId: string | null;
-}): { ok: boolean; reason: string; signerNpub: string | null } {
-  const wrapper = input.signature && typeof input.signature === 'object' && !Array.isArray(input.signature)
-    ? input.signature as Record<string, unknown>
-    : null;
-  if (!wrapper) {
-    return { ok: false, reason: 'missing_instruction_signature', signerNpub: null };
-  }
-  const event = isNostrEventLike(wrapper.nostr_event) ? wrapper.nostr_event : null;
-  if (!event) {
-    return { ok: false, reason: 'invalid_instruction_signature_event', signerNpub: null };
-  }
-  const signerNpub = nip19.npubEncode(event.pubkey);
-  const bodySha256 = sha256Hex(input.body);
-  if (wrapper.version !== 1) {
-    return { ok: false, reason: 'unsupported_instruction_signature_version', signerNpub };
-  }
-  if (event.kind !== AGENT_INSTRUCTION_SIGNATURE_KIND) {
-    return { ok: false, reason: 'invalid_instruction_signature_kind', signerNpub };
-  }
-  if (getNostrTagValue(event, 'protocol') !== AGENT_INSTRUCTION_SIGNATURE_PROTOCOL) {
-    return { ok: false, reason: 'invalid_instruction_signature_protocol', signerNpub };
-  }
-  if (!verifyEvent(event)) {
-    return { ok: false, reason: 'invalid_instruction_signature', signerNpub };
-  }
-  if (event.content !== input.body) {
-    return { ok: false, reason: 'instruction_body_mismatch', signerNpub };
-  }
-  if (wrapper.body_sha256 !== bodySha256 || getNostrTagValue(event, 'body_sha256') !== bodySha256) {
-    return { ok: false, reason: 'instruction_body_hash_mismatch', signerNpub };
-  }
-  if (!input.actorNpub || signerNpub !== input.actorNpub || wrapper.signer_npub !== input.actorNpub) {
-    return { ok: false, reason: 'instruction_signer_mismatch', signerNpub };
-  }
-  if (input.workspaceId && getNostrTagValue(event, 'workspace_id') !== input.workspaceId) {
-    return { ok: false, reason: 'instruction_workspace_mismatch', signerNpub };
-  }
-  if (input.channelId && getNostrTagValue(event, 'channel_id') !== input.channelId) {
-    return { ok: false, reason: 'instruction_channel_mismatch', signerNpub };
-  }
-  const signatureThreadId = getNostrTagValue(event, 'thread_id');
-  if (signatureThreadId && input.threadId && signatureThreadId !== input.threadId) {
-    return { ok: false, reason: 'instruction_thread_mismatch', signerNpub };
-  }
-  return { ok: true, reason: 'verified', signerNpub };
 }
 
 function safeJsonParse(value: string): Record<string, unknown> | null {
@@ -2906,6 +2837,22 @@ export class WorkspaceSubscriptionManager {
   private freshAppRuntime: {stop(subscriptionId:string):void}|null=null;
   setFreshAppRuntime(runtime:{stop(subscriptionId:string):void}):void{this.freshAppRuntime=runtime;}
 
+  private typedInbox: TypedInboxService | null = null;
+  setTypedInbox(typedInbox: TypedInboxService | null): void {
+    this.typedInbox = typedInbox;
+  }
+
+  /** Runs `fn` with the agent's current signing identity, wiping any per-call key copy afterwards. */
+  async withBotIdentity<T>(botNpub: string, fn: (identity: RuntimeBotIdentity) => Promise<T>): Promise<T | null> {
+    const identity = await this.resolveStoredBotIdentity(botNpub);
+    if (!identity) return null;
+    try {
+      return await fn(identity);
+    } finally {
+      if ('botSecret' in identity && identity.botSecret !== this.getInstanceIdentity()?.secretKey) identity.botSecret.fill(0);
+    }
+  }
+
   async startupReload(): Promise<void> {
     const records = this.store.listStartupCandidates();
     for (const record of records) {
@@ -4892,6 +4839,28 @@ export class WorkspaceSubscriptionManager {
     }
   }
 
+  /** Offers an owner's mention to the typed Inbox intake; null when no single local agent is mentioned. */
+  private async offerTypedInbox(input: {
+    record: WorkspaceSubscriptionRecord;
+    channel: FlightDeckPgChannel;
+    channelId: string;
+    message: FlightDeckPgMessage;
+    mentionedProfiles: AgentDefinitionRecord[];
+  }): Promise<TypedInboxIntakeResult | null> {
+    const typedInbox = this.typedInbox;
+    const agent = input.mentionedProfiles.length === 1 ? input.mentionedProfiles[0]! : null;
+    if (!typedInbox || !agent) return null;
+    const result = await this.withBotIdentity(agent.botNpub, (identity) =>
+      typedInbox.offer({
+        subscription: input.record,
+        identity,
+        channelId: input.channelId,
+        channel: input.channel,
+        message: input.message,
+      }));
+    return result;
+  }
+
   private async handleFlightDeckPgChatEvent(
     record: WorkspaceSubscriptionRecord,
     event: FlightDeckPgEvent,
@@ -5025,6 +4994,39 @@ export class WorkspaceSubscriptionManager {
         const mentionedProfiles = this.agentStore
           .listByWorkspaceAndBot(this.getEffectiveWorkspaceNpub(record), record.botNpub)
           .filter((agent) => mentionedAgentNpubs.includes(agent.botNpub));
+        const typedInboxAgents = (localAudience.length > 0 ? localAudience : mentionedProfiles)
+          .filter((profile) => mentionedAgentNpubs.includes(profile.botNpub));
+        const typedInboxResult = this.typedInbox && directSignature.ok && hydrated.channel
+          ? await this.offerTypedInbox({
+            record,
+            channel: hydrated.channel,
+            channelId,
+            message,
+            mentionedProfiles: typedInboxAgents,
+          })
+          : null;
+        if (typedInboxResult?.handled) {
+          // The assigned agent has no write access to its owner's Inbox channel, so an ordinary reply is never attempted.
+          return this.appendDispatchHistory(record, {
+            at: new Date().toISOString(),
+            kind: 'chat',
+            action: 'chat_direct_suppressed',
+            agentId: typedInboxAgents[0]?.agentId ?? 'unresolved-agent-target',
+            sessionId: null,
+            recordId: message.id,
+            bindingId: message.thread_id ?? message.thread_source_message_id ?? message.id,
+            bindingType: 'thread',
+            status: 'suppressed',
+            suppressionReason: 'typed_inbox_intake',
+            sourceLabel,
+            details: {
+              channel_id: channelId,
+              typed_inbox_outcome: typedInboxResult.outcome,
+              typed_inbox_code: typedInboxResult.code ?? null,
+              source: 'flightdeck_pg',
+            },
+          });
+        }
         const direct = await this.chatRuntime.handleDirectChat({
           subscription: record,
           botIdentity: runtime.botIdentity,

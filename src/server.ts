@@ -1,6 +1,8 @@
 import { AppConsumerEnrollment } from "./ambulando/enrollment";
 import { createFreshAppToolHandler } from "./ambulando/session-tools";
 import { createAppConsumerFoundation } from "./ambulando/server-foundation";
+import { AmbulandoConsumerStore } from "./ambulando/consumer-store";
+import { TypedInboxService } from "./ambulando/typed-inbox/service";
 import { handleAppConsumerRoute } from "./ambulando/host-routes";
 import { createAppDataBindingAuthorizer } from "./signing/app-data-binding";
 import { restrictedHostRouteRefusal } from "./server/e1-restricted-host-routes";
@@ -2728,6 +2730,24 @@ const appConsumerEnrollment = new AppConsumerEnrollment(
   appConsumerFoundation.configurations, () => appConsumerHost,
 );
 workspaceSubscriptionManager.setFreshAppRuntime(appConsumerHost);
+const typedInbox = new TypedInboxService({
+  store: new AmbulandoConsumerStore(join(wingmanDataDir, "wingman.db")),
+  sessions: sessionDispatchService,
+  dispatches: sessionDispatchStore,
+  defaultAgent: config.defaultAgent,
+  subscription: (id) => workspaceSubscriptionStore.getBySubscriptionId(id),
+  profile: (_subscription, agentNpub) => agentDefinitionStore.getByBotNpub(agentNpub),
+  candidateAgents: (subscription) => subscription.managedByNpub
+    ? agentDefinitionStore.listForManagerNpub(subscription.managedByNpub)
+      .filter((profile) => profile.enabled && !profile.archived)
+      .map((profile) => profile.botNpub)
+    : [],
+  withIdentity: (agentNpub, fn) => workspaceSubscriptionManager.withBotIdentity(agentNpub, fn),
+  log: (message) => writeServerLog("WARN", "[typed-inbox]", { message }),
+});
+workspaceSubscriptionManager.setTypedInbox(typedInbox);
+typedInbox.start();
+process.once("exit", () => typedInbox.stop());
 appConsumerHost.startup();
 process.once("exit",()=>appConsumerHost?.shutdown());
 const dispatchPipelineRuntime = new DispatchPipelineRuntime({

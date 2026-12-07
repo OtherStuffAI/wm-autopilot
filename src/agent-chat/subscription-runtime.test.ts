@@ -3068,6 +3068,90 @@ describe('WorkspaceSubscriptionManager', () => {
     expect(saved?.recentSseEvents.some((item) => item.eventType === 'flightdeck_pg.audience_changed')).toBe(true);
   });
 
+  describe('typed Inbox intake hook', () => {
+    async function runInboxEvent(input: { channelMetadata: Record<string, unknown>; offerResult: { handled: boolean; outcome: string } }) {
+      const dbPath = makeTempDb();
+      const liveController = new AbortController();
+      const instanceIdentity = makeInstanceIdentity();
+      const signer = makeSignedInstructionIdentity();
+      const offers: Array<{ channelId: string; agentNpub: string; messageId: string }> = [];
+      const directCalls: string[] = [];
+      const body = '@[Builder](mention:agent:npub1Builder) Remember to call the accountant';
+      const event = {
+        event_id: 'event-inbox-1', cursor: encodeFlightDeckPgEventCursor(401), workspace_id: 'workspace-1',
+        channel_id: 'channel-1', actor_id: 'actor-user', event_type: 'flightdeck_pg.message.created',
+        entity_type: 'message', entity_id: 'message-inbox-1', operation: 'created', row_version: 401,
+        visible_to_audience_npubs: ['npub1Builder'], payload: {},
+      };
+      const botKeys = new Map([['npub1Builder', makeBotKeyRecord('npub1Builder')]]);
+      const { manager, store, agentStore, profilePolicyStore, towerAudience } = createTestManager(dbPath, botKeys, undefined, instanceIdentity, undefined, {
+        reconcileFlightDeckPgEventSubscriptionAgents: async () => ({ agent_npubs: ['npub1Builder'], audience_npubs: ['npub1Builder'], rejected_audience: [] }),
+        connectFlightDeckPgEventStream: async () => new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`event: flightdeck_pg.event\ndata: ${JSON.stringify(event)}\n\n`));
+            controller.close();
+          },
+        })),
+        chatRuntime: {
+          clearSubscriptionBlocked: () => undefined,
+          handleDirectChat: async (call: { event: { entity_id?: string } }) => {
+            directCalls.push(String(call.event.entity_id));
+            liveController.abort();
+            return { handled: true, reason: 'direct_chat_queued' };
+          },
+        } as never,
+        fetchFlightDeckPgChannel: async () => ({ id: 'channel-1', workspace_id: 'workspace-1', kind: 'channel', metadata: input.channelMetadata }),
+        fetchFlightDeckPgChannelMessages: async () => ({
+          messages: [{
+            id: 'message-inbox-1', workspace_id: 'workspace-1', channel_id: 'channel-1', thread_id: 'message-inbox-1', thread_source_message_id: 'message-inbox-1', body,
+            metadata: {
+              mentions: [{ npub: 'npub1Builder', type: 'agent' }],
+              agent_instruction_signature: makeInstructionSignature({ body, signer, workspaceId: 'workspace-1', channelId: 'channel-1', threadId: 'message-inbox-1' }),
+            },
+            sender_npub: signer.npub, created_by_actor_npub: signer.npub, created_by_actor_id: 'actor-user', row_version: 1,
+          }],
+          next_cursor: null,
+        }),
+      });
+      manager.setTypedInbox({
+        offer: async (call: { channelId: string; identity: { botNpub: string }; message: { id: string } }) => {
+          offers.push({ channelId: call.channelId, agentNpub: call.identity.botNpub, messageId: call.message.id });
+          if (input.offerResult.handled) liveController.abort();
+          return input.offerResult;
+        },
+      } as never);
+      await seedLegacySharedSubscription(manager, store, { managedByNpub: 'npub1manager', packageJson: makeConnectPackageForWorkspace('workspace-1', 'npub1workspaceservice') });
+      const imported = await manager.importAgentConnectPackage({
+        managedByNpub: 'npub1manager',
+        packageJson: makeConnectPackageForWorkspace('workspace-1', 'npub1workspaceservice'),
+        onboardingSource: 'nostr_33357',
+      });
+      saveDirectChatAgent(agentStore, { agentId: 'Builder', botNpub: 'npub1Builder', managedByNpub: 'npub1manager' });
+      seedAcceptedAudience({ profilePolicyStore, agentStore, towerAudience }, imported.subscription, ['Builder']);
+      await (manager as unknown as {
+        runFlightDeckPgLiveEventLoop: (subscriptionId: string, signal: AbortSignal, isStartupReload: boolean) => Promise<void>;
+      }).runFlightDeckPgLiveEventLoop(imported.subscription.subscriptionId, liveController.signal, false);
+      return { offers, directCalls, history: store.getBySubscriptionId(imported.subscription.subscriptionId)?.recentDispatches ?? [], ownerNpub: signer.npub };
+    }
+
+    test('routes an owner mention in an Inbox channel to typed intake instead of the ordinary chat reply', async () => {
+      const probe = await runInboxEvent({
+        channelMetadata: { system_key: 'ambulando.inbox', personal_inbox: { schema_version: 1, owner_npub: 'npub1owner' } },
+        offerResult: { handled: true, outcome: 'admitted' },
+      });
+      expect(probe.offers).toEqual([{ channelId: 'channel-1', agentNpub: 'npub1Builder', messageId: 'message-inbox-1' }]);
+      expect(probe.directCalls).toEqual([]);
+      expect(probe.history.some((entry) => entry.suppressionReason === 'typed_inbox_intake')).toBe(true);
+    });
+
+    test('leaves an ordinary typed channel mention to the ordinary chat runtime', async () => {
+      const probe = await runInboxEvent({ channelMetadata: {}, offerResult: { handled: false, outcome: 'not_inbox_channel' } });
+      expect(probe.offers).toHaveLength(1);
+      expect(probe.directCalls).toEqual(['message-inbox-1']);
+      expect(probe.history.some((entry) => entry.suppressionReason === 'typed_inbox_intake')).toBe(false);
+    });
+  });
+
   test('uses one authoritative PG event consumer instead of racing SSE and polling', async () => {
     const dbPath = makeTempDb();
     const instanceIdentity = makeInstanceIdentity();

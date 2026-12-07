@@ -1,0 +1,409 @@
+import { describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { getPublicKey, generateSecretKey, nip19 } from "nostr-tools";
+import type { AgentDefinitionRecord } from "../../agent-chat/types";
+import type { SessionDispatchService } from "../../session-dispatch/session-dispatch-service";
+import type { SessionDispatchStore } from "../../session-dispatch/session-dispatch-store";
+import { typedInboxChannel, verifyTypedInboxGrants } from "./contract";
+import { TypedInboxService } from "./service";
+import { newStore, TypedWorld, type Actor } from "./test-world";
+
+interface DispatchRecord {
+  dispatchId: string;
+  workerSessionId: string;
+  state: string;
+  terminalStatus: string | null;
+  terminalMessage: string | null;
+  prompt: string;
+  reportingContext: Record<string, unknown>;
+}
+
+function harness(
+  world: TypedWorld,
+  opts: {
+    agent?: Actor;
+    store?: ReturnType<typeof newStore>;
+    subscriptionId?: string;
+    candidates?: string[];
+  } = {},
+) {
+  const agent = opts.agent ?? world.agent;
+  const store = opts.store ?? newStore();
+  const records: DispatchRecord[] = [];
+  const sessions = {
+    createForApp: async (
+      input: { prompt: string; reportingContext: Record<string, unknown> },
+      authorize: () => Promise<unknown>,
+    ) => {
+      await authorize();
+      const record: DispatchRecord = {
+        dispatchId: randomUUID(),
+        workerSessionId: randomUUID(),
+        state: "running",
+        terminalStatus: null,
+        terminalMessage: null,
+        prompt: input.prompt,
+        reportingContext: input.reportingContext,
+      };
+      records.push(record);
+      return record;
+    },
+  } as unknown as SessionDispatchService;
+  const dispatches = { list: () => records } as unknown as SessionDispatchStore;
+  const subscription = {
+    subscriptionId: opts.subscriptionId ?? randomUUID(),
+    backendConnectionId: world.connectionId,
+    backendBaseUrl: world.origin,
+    towerServiceNpub: world.serviceNpub,
+    workspaceId: world.workspaceId,
+    sourceAppNpub: world.appNpub,
+    managedByNpub: world.owner.npub,
+  };
+  const profile = () =>
+    ({
+      agentId: "profile-1",
+      botNpub: agent.npub,
+      workingDirectory: "/tmp/inbox",
+      enabled: true,
+      archived: false,
+      instructorNpubs: [world.owner.npub],
+      directChat: { sessionAgent: "claude", directory: "/tmp/inbox", enabled: true },
+    }) as unknown as AgentDefinitionRecord;
+  const logs: string[] = [];
+  const build = () =>
+    new TypedInboxService({
+      store,
+      sessions,
+      dispatches,
+      defaultAgent: "claude",
+      subscription: (id) => (id === subscription.subscriptionId ? subscription : null),
+      profile,
+      withIdentity: (npub, fn) =>
+        npub === agent.npub ? fn(world.agentIdentity(agent)) : Promise.resolve(null),
+      candidateAgents: () => opts.candidates ?? [],
+      tower: world.tower,
+      appDataFetch: () => world.fetchFor(agent),
+      log: (message) => logs.push(message),
+    });
+  const service = build();
+  const offer = (message: ReturnType<TypedWorld["capture"]>["message"], channel: unknown = world.channel()) =>
+    service.offer({
+      subscription,
+      identity: world.agentIdentity(agent),
+      channelId: world.channelId,
+      channel,
+      message,
+    });
+  return { store, records, service, build, offer, logs, subscription };
+}
+
+function ready(world: TypedWorld) {
+  world.bind();
+  return harness(world);
+}
+
+describe("typed Inbox authority contract", () => {
+  const owner = nip19.npubEncode(getPublicKey(generateSecretKey()));
+  const agent = nip19.npubEncode(getPublicKey(generateSecretKey()));
+  const grant = (npub: string, id: string, permissions: string[], type = "person") => ({
+    principal_type: type,
+    principal: { type, id, actor_id: id, npub },
+    permissions,
+  });
+  const exact = () => [
+    grant(owner, "a", ["channel.read", "channel.write", "channel.manage", "channel.grants.read", "channel.grants.manage"]),
+    grant(agent, "b", ["channel.read", "comment.create", "channel.grants.read"]),
+  ];
+
+  test("recognizes only the owner's Inbox channel metadata", () => {
+    const channel = {
+      id: "c1",
+      kind: "channel",
+      metadata: { system_key: "ambulando.inbox", personal_inbox: { schema_version: 1, owner_npub: owner } },
+    };
+    expect(typedInboxChannel(channel)).toEqual({ channelId: "c1", ownerNpub: owner });
+    expect(typedInboxChannel({ ...channel, metadata: { system_key: "other" } })).toBeNull();
+    expect(typedInboxChannel({ ...channel, kind: "dm" })).toBeNull();
+    expect(typedInboxChannel({ id: "c1", kind: "channel", metadata: null })).toBeNull();
+    expect(
+      typedInboxChannel({ ...channel, metadata: { system_key: "ambulando.inbox", personal_inbox: { schema_version: 2, owner_npub: owner } } }),
+    ).toBeNull();
+  });
+
+  test("accepts exactly the reviewed owner and agent bundles and nothing else", () => {
+    expect(verifyTypedInboxGrants({ grants: exact(), ownerNpub: owner, agentNpub: agent })).toEqual({
+      ownerActorId: "a",
+      agentActorId: "b",
+    });
+    const extraPrincipal = [...exact(), grant(owner.replace("npub1", "npub1x"), "c", ["channel.read"])];
+    const extraPermission = exact();
+    extraPermission[1]!.permissions.push("channel.write");
+    const missingPermission = exact();
+    missingPermission[0]!.permissions.pop();
+    const withGroup = [...exact(), grant("npub1g", "g", ["channel.read"], "group")];
+    for (const grants of [extraPrincipal, extraPermission, missingPermission, withGroup, exact().slice(0, 1), "nope"])
+      expect(() => verifyTypedInboxGrants({ grants, ownerNpub: owner, agentNpub: agent })).toThrow("typed_inbox_grants_invalid");
+  });
+});
+
+describe("typed Inbox intake", () => {
+  test("owner capture is claimed, prepared by a supervised session and published as proposal and options", async () => {
+    const world = new TypedWorld();
+    const { offer, records, service } = ready(world);
+    const { message, captureId } = world.capture();
+
+    const result = await offer(message);
+    expect(result).toMatchObject({ handled: true, outcome: "admitted" });
+    // Offer drains: the claim is durable and a structured-proposal session exists.
+    expect(records).toHaveLength(1);
+    expect(records[0]!.reportingContext.completionMode).toBe("structured_inbox_proposal");
+    expect(records[0]!.prompt).toContain("Draft the partner comparison");
+    expect(world.rows("capture_preparations")[0]).toMatchObject({ status: "preparing", capture_item_id: captureId });
+
+    records[0]!.state = "completed";
+    records[0]!.terminalStatus = "completed";
+    records[0]!.terminalMessage = world.proposalOutput(captureId, message.id);
+    await service.tick();
+
+    expect(world.rows("capture_preparations")[0]).toMatchObject({ status: "ready" });
+    expect(world.rows("capture_proposals")).toHaveLength(1);
+    expect(world.rows("proposal_options")).toHaveLength(3);
+    expect(world.rows("capture_proposals")[0]!.created_by_actor_id).toBe(world.agent.actorId);
+  });
+
+  test("the agent never writes a human table and every request pins the reviewed profile", async () => {
+    const world = new TypedWorld();
+    const { offer, records, service } = ready(world);
+    const { message, captureId } = world.capture();
+    await offer(message);
+    records[0]!.terminalStatus = "completed";
+    records[0]!.terminalMessage = world.proposalOutput(captureId, message.id);
+    await service.tick();
+
+    const tables = new Set(
+      world.requests.flatMap((r) => (r.body?.ops as Array<{ table: string }> | undefined) ?? []).map((op) => op.table),
+    );
+    expect([...tables].sort()).toEqual(["capture_preparations", "capture_proposals", "proposal_options"]);
+    expect(world.requests.every((r) => r.manifestVersion === "3")).toBe(true);
+    expect(world.requests.some((r) => r.path.includes("message"))).toBe(false);
+  });
+
+  test("ordinary typed channels and non-owner authors are untouched", async () => {
+    const world = new TypedWorld();
+    const { offer } = ready(world);
+    const { message } = world.capture();
+    const ordinary = { ...world.channel(), metadata: {} };
+    expect(await offer(message, ordinary)).toEqual({ handled: false, outcome: "not_inbox_channel" });
+    const stranger = { ...message, created_by_actor_npub: nip19.npubEncode(getPublicKey(generateSecretKey())) };
+    expect(await offer(stranger)).toEqual({ handled: false, outcome: "not_inbox_channel" });
+    expect(world.requests).toHaveLength(0);
+  });
+
+  test("an unsigned capture in the owner's Inbox is refused without any write", async () => {
+    const world = new TypedWorld();
+    const { offer } = ready(world);
+    const { message } = world.capture();
+    const result = await offer({ ...message, metadata: {} });
+    expect(result).toMatchObject({ handled: true, outcome: "refused", code: "message_source_invalid" });
+    expect(world.writeRequests()).toHaveLength(0);
+  });
+
+  test("a channel with an extra principal or extra permission is refused and nothing is written", async () => {
+    for (const mutate of [
+      (w: TypedWorld) =>
+        w.extraGrants.push({
+          principal_type: "person",
+          principal: { type: "person", id: "x", actor_id: "x", npub: w.owner.npub.replace("npub1", "npub1q") },
+          permissions: ["channel.read"],
+        }),
+      (w: TypedWorld) => w.agentPermissions.push("channel.write"),
+    ]) {
+      const world = new TypedWorld();
+      const { offer, records } = ready(world);
+      const { message } = world.capture();
+      mutate(world);
+      const result = await offer(message);
+      expect(result).toMatchObject({ handled: true, outcome: "refused", code: "typed_inbox_grants_invalid" });
+      expect(records).toHaveLength(0);
+      expect(world.writeRequests()).toHaveLength(0);
+    }
+  });
+
+  test("grants the agent cannot read refuse as unverifiable and are never treated as an absent Inbox", async () => {
+    const world = new TypedWorld();
+    world.grantsReadable = false;
+    const { offer, records } = ready(world);
+    const { message } = world.capture();
+    const result = await offer(message);
+    expect(result).toMatchObject({ handled: true, outcome: "refused", code: "typed_inbox_grants_unverifiable" });
+    expect(records).toHaveLength(0);
+    expect(world.requests).toHaveLength(0);
+  });
+
+  test("an unapproved or absent typed profile is a no-op, but authorization failures are not swallowed", async () => {
+    for (const installed of ["none", "v2"] as const) {
+      const world = new TypedWorld();
+      world.installed = installed;
+      const { offer, records } = ready(world);
+      const { message } = world.capture();
+      const result = await offer(message);
+      expect(result).toMatchObject({ handled: true, outcome: "not_installed" });
+      expect(records).toHaveLength(0);
+      expect(world.writeRequests()).toHaveLength(0);
+    }
+    const denied = new TypedWorld();
+    denied.capabilitiesStatus = 403;
+    const { offer } = ready(denied);
+    const { message } = denied.capture();
+    expect(await offer(message)).toMatchObject({ handled: true, outcome: "refused" });
+    const wrongSha = new TypedWorld();
+    wrongSha.installed = "v3-wrong-sha";
+    const second = ready(wrongSha);
+    expect(await second.offer(wrongSha.capture().message)).toMatchObject({
+      handled: true,
+      outcome: "refused",
+      code: "typed_inbox_manifest_mismatch",
+    });
+  });
+
+  test("invalid skill output fails the preparation with a code and publishes no proposal", async () => {
+    const world = new TypedWorld();
+    const { offer, records, service } = ready(world);
+    const { message } = world.capture();
+    await offer(message);
+    records[0]!.terminalStatus = "completed";
+    records[0]!.terminalMessage = "I saved the proposal for you!";
+    await service.tick();
+    expect(world.rows("capture_preparations")[0]).toMatchObject({ status: "failed", error_code: "invalid_structured_proposal" });
+    expect(world.rows("capture_proposals")).toHaveLength(0);
+  });
+
+  test("a lost publish reply replays the same mutation without a duplicate proposal", async () => {
+    const world = new TypedWorld();
+    const { offer, records, service } = ready(world);
+    const { message, captureId } = world.capture();
+    await offer(message);
+    records[0]!.terminalStatus = "completed";
+    records[0]!.terminalMessage = world.proposalOutput(captureId, message.id);
+    world.loseNextBatchReply = true;
+    await service.tick();
+    // The write committed but the reply was lost: the retained mutation is replayed on the next tick.
+    expect(world.rows("capture_proposals")).toHaveLength(1);
+    await service.tick();
+    expect(world.rows("capture_proposals")).toHaveLength(1);
+    expect(world.rows("capture_preparations")[0]).toMatchObject({ status: "ready" });
+    const ids = world.requests.filter((r) => r.path === "/batch").map((r) => r.body!.client_mutation_id);
+    expect(ids.filter((id) => id === ids[ids.length - 1]).length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("a lost claim reply replays and still yields one preparation and one worker", async () => {
+    const world = new TypedWorld();
+    const { offer, records, service } = ready(world);
+    const { message } = world.capture();
+    world.loseNextBatchReply = true;
+    expect(await offer(message)).toMatchObject({ outcome: "admitted" });
+    expect(records).toHaveLength(0);
+    await service.tick();
+    expect(world.rows("capture_preparations")).toHaveLength(1);
+    expect(records).toHaveLength(1);
+    await service.tick();
+    expect(records).toHaveLength(1);
+  });
+
+  test("a bumped capture generation fences the late result: no proposal is written for the old generation", async () => {
+    const world = new TypedWorld();
+    const { offer, records, service } = ready(world);
+    const { message, captureId } = world.capture();
+    await offer(message);
+    const output = world.proposalOutput(captureId, message.id);
+    const capture = world.tables.get("capture_items")!.get(captureId)!;
+    capture.processing_generation = "2";
+    capture.row_version = "2";
+    records[0]!.terminalStatus = "completed";
+    records[0]!.terminalMessage = output;
+    await service.tick();
+    expect(world.rows("capture_proposals")).toHaveLength(0);
+    const generations = world.rows("capture_preparations").map((p) => [p.processing_generation, p.status]);
+    // The stale attempt stays unpublished; only the new generation is claimed afresh by recovery.
+    expect(generations).toContainEqual(["1", "preparing"]);
+    expect(generations).toContainEqual(["2", "preparing"]);
+  });
+
+  test("a same-agent assignment revision bump fences the result of the earlier revision", async () => {
+    const world = new TypedWorld();
+    const { offer, records, service } = ready(world);
+    const { message, captureId } = world.capture();
+    await offer(message);
+    records[0]!.terminalStatus = "completed";
+    records[0]!.terminalMessage = world.proposalOutput(captureId, message.id);
+    world.bind("2");
+    await service.tick();
+    expect(world.rows("capture_proposals")).toHaveLength(0);
+    expect(world.rows("capture_preparations").map((p) => [p.assignment_revision, p.status])).toContainEqual(["2", "preparing"]);
+  });
+
+  test("a reassigned agent is fenced and writes nothing; the new agent runs only from its own claim", async () => {
+    const world = new TypedWorld();
+    const first = ready(world);
+    const oldAgent = world.agent;
+    const { message, captureId } = world.capture();
+    await first.offer(message);
+    const stale = world.proposalOutput(captureId, message.id);
+    first.records[0]!.terminalStatus = "completed";
+    first.records[0]!.terminalMessage = stale;
+
+    // The owner reassigns the Inbox: a different agent, its own grants and a higher assignment revision.
+    const sk = generateSecretKey();
+    const replacement: Actor = { sk, npub: nip19.npubEncode(getPublicKey(sk)), actorId: randomUUID() };
+    world.agent = replacement;
+    world.bind("2", replacement);
+
+    const before = world.requests.filter((r) => r.actor === oldAgent.npub && r.path === "/batch").length;
+    await first.service.tick();
+    expect(world.requests.filter((r) => r.actor === oldAgent.npub && r.path === "/batch")).toHaveLength(before);
+    expect(world.rows("capture_proposals")).toHaveLength(0);
+
+    const second = harness(world, {
+      agent: replacement,
+      store: first.store,
+      subscriptionId: first.subscription.subscriptionId,
+      candidates: [replacement.npub],
+    });
+    await second.service.tick();
+    expect(second.records).toHaveLength(1);
+    expect(world.rows("capture_preparations").find((p) => p.assigned_producer_actor_id === replacement.actorId)).toMatchObject({
+      assignment_revision: "2",
+      status: "preparing",
+    });
+    second.records[0]!.terminalStatus = "completed";
+    second.records[0]!.terminalMessage = world.proposalOutput(captureId, message.id);
+    await second.service.tick();
+    expect(world.rows("capture_proposals")).toHaveLength(1);
+    expect(world.rows("capture_proposals")[0]).toMatchObject({
+      created_by_actor_id: replacement.actorId,
+      assignment_revision: "2",
+    });
+  });
+
+  test("restart recovery re-admits a failed attempt under a fresh recovery intent", async () => {
+    const world = new TypedWorld();
+    const first = ready(world);
+    const { message, captureId } = world.capture();
+    await first.offer(message);
+    first.records[0]!.terminalStatus = "completed";
+    first.records[0]!.terminalMessage = "not json";
+    await first.service.tick();
+    expect(world.rows("capture_preparations")[0]).toMatchObject({ status: "failed" });
+
+    // A restarted host rebuilds its services from the durable registry alone.
+    const restarted = first.build();
+    await restarted.tick();
+    expect(first.records).toHaveLength(2);
+    expect(first.records[1]!.reportingContext.completionMode).toBe("structured_inbox_proposal");
+    first.records[1]!.terminalStatus = "completed";
+    first.records[1]!.terminalMessage = world.proposalOutput(captureId, message.id);
+    await restarted.tick();
+    expect(world.rows("capture_preparations")[0]).toMatchObject({ status: "ready" });
+    expect(world.rows("capture_proposals")).toHaveLength(1);
+  });
+});
