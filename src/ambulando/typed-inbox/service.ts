@@ -289,7 +289,7 @@ export class TypedInboxService {
         // and one scan per workspace and agent however many subscriptions point at it.
         const profile = this.deps.profile(subscription, agentNpub);
         if (!profile || !profile.enabled || profile.archived || !profile.instructorNpubs?.includes(subscription.managedByNpub)) continue;
-        if (subscription.agentProfileId && subscription.agentProfileId !== profile.agentId) continue;
+        if (subscription.agentProfileId !== undefined && subscription.agentProfileId !== profile.agentId) continue;
         const key = `${subscription.towerServiceNpub}:${subscription.workspaceId}:${agentNpub}`;
         if (nowMs - (this.discoveredAt.get(key) ?? 0) < (this.deps.discoverIntervalMs ?? 300_000)) continue;
         this.discoveredAt.set(key, nowMs);

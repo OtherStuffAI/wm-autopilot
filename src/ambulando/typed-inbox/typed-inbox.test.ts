@@ -261,6 +261,7 @@ describe("typed Inbox intake", () => {
       { subscriptionExtras: { lifecycleStatus: "locally_disconnected" } },
       { subscriptionExtras: { wsKeyStatus: "failed" } },
       { subscriptionExtras: { agentProfileId: "someone-else" } },
+      { subscriptionExtras: { agentProfileId: null } },
       { instructors: [] as string[] },
     ]) {
       const w = new TypedWorld();
