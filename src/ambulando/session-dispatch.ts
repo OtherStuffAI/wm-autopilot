@@ -7,8 +7,12 @@ import type {
   AmbulandoRuntimeAuthority,
   LocalRuntimeAuthority,
 } from "./runtime-authority";
-import type { AmbulandoActivityPublisher } from "./activity";
-import type { AmbulandoWriter } from "./writer";
+import { AmbulandoActivityPublisher } from "./activity";
+import { AmbulandoWriter } from "./writer";
+import {
+  AmbulandoPersonalInboxProducer,
+  type InboxCaptureContext,
+} from "./personal-inbox";
 
 /** Reuses the production supervised dispatch record and prompt queue; model/provider execution is never inferred. */
 export class AmbulandoSessionDispatch {
@@ -27,6 +31,7 @@ export class AmbulandoSessionDispatch {
     private readonly writer: AmbulandoWriter,
     private readonly activity?: AmbulandoActivityPublisher,
     private readonly subscriptionId?: string,
+    private readonly personalInbox?: AmbulandoPersonalInboxProducer,
   ) {}
   private matches(intentKey: string) {
     const key = bindingKey(this.client.binding);
@@ -49,12 +54,33 @@ export class AmbulandoSessionDispatch {
     if (prior.length) return { sessionId: prior[0]!.workerSessionId };
     const profile = this.local();
     const binding = this.client.binding;
+    const inboxContext = this.personalInbox
+      ? await this.personalInbox.resolveCaptureContext(source)
+      : null;
+    if (inboxContext && this.personalInbox) {
+      const claimed = await this.personalInbox.claimPreparation(
+        inboxContext,
+        intentKey,
+      );
+      if (claimed.outcome === "already_ready") {
+        return { sessionId: `already-ready:${claimed.preparationId}` };
+      }
+      if (claimed.outcome === "already_claimed") {
+        throw new AppDataError("inbox_preparation_lease_held");
+      }
+    }
+    const prompt =
+      inboxContext && this.personalInbox
+        ? this.personalInbox.buildPreparationPrompt(inboxContext, source)
+        : source.body;
     const record = await this.service.createForApp(
       {
         agent: profile.agentType,
         directory: profile.directory,
-        name: "Ambulando agent work",
-        prompt: source.body,
+        name: inboxContext
+          ? "Personal Inbox preparation"
+          : "Ambulando agent work",
+        prompt,
         reportingContext: {
           ambulandoIntentKey: intentKey,
           ambulandoBindingKey: bindingKey(binding),
@@ -62,6 +88,10 @@ export class AmbulandoSessionDispatch {
           workspaceId: binding.workspaceId,
           channelId: source.channelId,
           threadId: source.threadId,
+          completionMode: inboxContext
+            ? "structured_inbox_proposal"
+            : "chat_reply",
+          ...(inboxContext ? { inboxContext } : {}),
         },
       },
       async () => {
@@ -90,7 +120,9 @@ export class AmbulandoSessionDispatch {
             ambulandoIntentKey: intentKey,
             bindingType: "thread",
             bindingId: source.threadId,
-            goal: "Respond to the verified Ambulando source in its current thread",
+            goal: inboxContext
+              ? "Prepare a validated structured Personal Inbox proposal without executing proposed work"
+              : "Respond to the verified Ambulando source in its current thread",
             nextAction: "reflect",
           },
         };
@@ -111,15 +143,63 @@ export class AmbulandoSessionDispatch {
     if (record.state === "failed")
       throw new AppDataError("agent_execution_failed");
     const source = record.reportingContext.source as VerifiedMessageSource;
+    const completionMode = String(
+      record.reportingContext.completionMode ?? "chat_reply",
+    );
+    const inboxContext = record.reportingContext.inboxContext as
+      | InboxCaptureContext
+      | undefined;
     await this.activity?.publish(record, source);
     if (!record.terminalStatus)
       return { state: "accepted", sessionId: record.workerSessionId };
     if (
       record.terminalStatus !== "completed" ||
       !record.terminalMessage?.trim()
-    )
+    ) {
+      if (
+        completionMode === "structured_inbox_proposal" &&
+        inboxContext &&
+        this.personalInbox
+      ) {
+        await this.personalInbox
+          .markPreparationFailed(
+            inboxContext,
+            intentKey,
+            "agent_execution_failed",
+            "Preparation session ended without a structured proposal.",
+          )
+          .catch(() => {});
+      }
       throw new AppDataError("agent_execution_failed");
+    }
     await this.verifySource(source);
+    if (completionMode === "structured_inbox_proposal") {
+      if (!inboxContext || !this.personalInbox) {
+        throw new AppDataError("inbox_producer_unavailable");
+      }
+      try {
+        await this.personalInbox.publishProposalAndVerify(
+          inboxContext,
+          source,
+          record.terminalMessage.trim(),
+          intentKey,
+          this.verifySource,
+        );
+      } catch (error) {
+        const code =
+          error instanceof AppDataError ? error.code : "proposal_publish_failed";
+        await this.personalInbox
+          .markPreparationFailed(
+            inboxContext,
+            intentKey,
+            code,
+            "Proposal validation or persistence failed; raw output withheld from chat.",
+          )
+          .catch(() => {});
+        throw new AppDataError("agent_execution_failed");
+      }
+      return { state: "completed", sessionId: record.workerSessionId };
+    }
     await this.writer.message({
       key: `dispatch:${record.dispatchId}`,
       channelId: source.channelId,

@@ -27,6 +27,7 @@ import { AmbulandoSessionDispatch } from "./session-dispatch";
 import { AmbulandoActivityPublisher, type ActivityWitness } from "./activity";
 import { AmbulandoTaskTools } from "./task-tools";
 import { AmbulandoNotificationProducer } from "./notification-producer";
+import { AmbulandoPersonalInboxProducer } from "./personal-inbox";
 import type { VerifiedMessageSource } from "./message-source";
 
 export interface AmbulandoRuntimeOptions {
@@ -59,6 +60,7 @@ export class AmbulandoRuntime {
   readonly writer: AmbulandoWriter;
   readonly consumer: AmbulandoMessageConsumer;
   readonly notifications: AmbulandoNotificationProducer;
+  readonly personalInbox: AmbulandoPersonalInboxProducer;
   readonly tasks: AmbulandoTaskTools;
   readonly files: AmbulandoFileTools;
   readonly documents: AmbulandoDocumentTools;
@@ -103,6 +105,10 @@ export class AmbulandoRuntime {
       this.authority,
       verifySource,
     );
+    this.personalInbox = new AmbulandoPersonalInboxProducer(
+      this.client,
+      this.writer,
+    );
     const dispatch = new AmbulandoSessionDispatch(
       this.client,
       this.authority,
@@ -113,6 +119,7 @@ export class AmbulandoRuntime {
       this.writer,
       activity,
       options.subscriptionId,
+      this.personalInbox,
     );
     this.notifications = new AmbulandoNotificationProducer(
       this.client,
@@ -136,6 +143,15 @@ export class AmbulandoRuntime {
               table as import("./comment-tools").CommentTable,
               id,
             ),
+      async () => {
+        if (!options.binding.channelId) return;
+        await this.personalInbox.recoverUnclaimedCaptures(
+          options.binding.channelId,
+          (mentionId) => this.consumer.verify(mentionId),
+          (intentKey, source) =>
+            this.store.admitRecovered(this.client.binding, intentKey, source),
+        );
+      },
     );
     const authorizeTool = async (channel?: string) => {
       const { producer } = await this.authority.binding();

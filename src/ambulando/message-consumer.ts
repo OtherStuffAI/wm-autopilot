@@ -21,6 +21,7 @@ export class AmbulandoMessageConsumer {
     private readonly dispatch: AmbulandoDispatch,
     private readonly onMention?: (mentionId: string) => Promise<void>,
     private readonly onRow?: (table: string, id: string) => Promise<void>,
+    private readonly onAfterSync?: () => Promise<void>,
   ) {}
   private async graph(): Promise<string> {
     const graph = await this.client.request("GET", "/resources/graph");
@@ -284,6 +285,7 @@ export class AmbulandoMessageConsumer {
       throw new AppDataError("access_changed");
     await this.client.guard();
     this.store.admitPage(this.client.binding, page.cursor, before, sources);
+    await this.onAfterSync?.();
     await this.drain();
   }
   async drain(): Promise<void> {
@@ -293,6 +295,16 @@ export class AmbulandoMessageConsumer {
   private async execute(admission: Admission): Promise<void> {
     await this.client.guard();
     if (admission.state === "submitting" || admission.state === "accepted") {
+      if (admission.sessionId?.startsWith("already-ready:")) {
+        this.store.transition(
+          this.client.binding,
+          admission.intentKey,
+          admission.state,
+          "completed",
+          admission.sessionId,
+        );
+        return;
+      }
       let evidence;
       try {
         evidence = await this.dispatch.reconcile(admission.intentKey);
@@ -374,17 +386,35 @@ export class AmbulandoMessageConsumer {
       "pending",
       "submitting",
     );
-    const result = await this.dispatch.submit(
-      admission.intentKey,
-      admission.source,
-    );
+    let result: { sessionId: string };
+    try {
+      result = await this.dispatch.submit(
+        admission.intentKey,
+        admission.source,
+      );
+    } catch (error) {
+      if (
+        error instanceof AppDataError &&
+        error.code === "inbox_preparation_lease_held"
+      ) {
+        // Another live worker already holds an unexpired lease; roll back to pending without spawning a duplicate worker.
+        this.store.transition(
+          this.client.binding,
+          admission.intentKey,
+          "submitting",
+          "pending",
+        );
+        return;
+      }
+      throw error;
+    }
     if (!result.sessionId)
       throw new AppDataError("dispatch_missing_session_evidence");
     this.store.transition(
       this.client.binding,
       admission.intentKey,
       "submitting",
-      "accepted",
+      result.sessionId.startsWith("already-ready:") ? "completed" : "accepted",
       result.sessionId,
     );
   }

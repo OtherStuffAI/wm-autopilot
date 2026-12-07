@@ -156,6 +156,27 @@ export class AmbulandoConsumerStore {
         .run(bindingKey(binding), cursor, accessRevision);
     })();
   }
+  /** Idempotent durable recovery admission (e.g. after host outage or expired preparation lease) without moving cursor. */
+  admitRecovered(
+    binding: AppRuntimeBinding,
+    intentKey: string,
+    source: VerifiedMessageSource,
+  ): boolean {
+    if (source.recipientNpub !== binding.signerNpub)
+      throw new Error("Admission recipient mismatch");
+    const existing = this.get(binding, intentKey);
+    if (existing) {
+      if (JSON.stringify(existing.source) !== JSON.stringify(source))
+        throw new Error("Admission source changed");
+      return false;
+    }
+    const result = this.db
+      .query(
+        "INSERT OR IGNORE INTO ambulando_admissions(binding,intent_key,source_json,state) VALUES(?,?,?,'pending')",
+      )
+      .run(bindingKey(binding), intentKey, JSON.stringify(source));
+    return result.changes === 1;
+  }
   reset(binding: AppRuntimeBinding): void {
     this.db
       .query(
