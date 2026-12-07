@@ -1,11 +1,13 @@
 import { secretPipelineFunctions } from "../secrets/secret-runtime";
 import { runtimeFunctionHash } from "./pipeline-function-pins";
-import { readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import type { FunctionRegistry } from "./declarative";
+import { importFunctionModules, type FunctionModuleResult } from "./function-module-cache";
+import { isRuntimeSnapshotName } from "./runtime-snapshot";
 import type { JsonObject, PipelineScope } from "./pipeline-store";
 import {
   ensurePipelineDirectories,
@@ -95,27 +97,45 @@ async function loadFunctionDirectory(input: {
 }): Promise<PipelineFunctionRecord[]> {
   if (!existsSync(input.directory)) return [];
   const entries = await readdir(input.directory, { withFileTypes: true });
+  const sources = await Promise.all(entries
+    .filter((entry) => entry.isFile() && isFunctionModule(entry.name))
+    .map(async (entry): Promise<FunctionSource> => {
+      const path = join(input.directory, entry.name);
+      try {
+        return { path, source: await readFile(path, "utf8") };
+      } catch (error) {
+        return { path, error };
+      }
+    }));
+  const modules = await importFunctionModules(
+    input.directory,
+    sources.filter((entry): entry is { path: string; source: string } => "source" in entry),
+  );
   const records: PipelineFunctionRecord[] = [];
-  for (const entry of entries) {
-    if (!entry.isFile() || !isFunctionModule(entry.name)) continue;
-    const path = join(input.directory, entry.name);
-    records.push(await loadFunctionFile({ ...input, path }));
+  for (const source of sources) {
+    records.push(loadFunctionFile({ ...input, path: source.path, source, loaded: modules.get(source.path) }));
   }
   return records.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function loadFunctionFile(input: {
+type FunctionSource = { path: string; source: string } | { path: string; error: unknown };
+
+function loadFunctionFile(input: {
   path: string;
   scope: PipelineScope | "builtin";
   ownerAlias: string | null;
   registry: FunctionRegistry;
-}): Promise<PipelineFunctionRecord> {
+  source: FunctionSource;
+  loaded: FunctionModuleResult | undefined;
+}): PipelineFunctionRecord {
   const fallbackName = `${input.scope}.${functionNameFromFilename(input.path)}`;
   let hash: string | null = null;
   try {
-    const source = await readFile(input.path, "utf8");
-    hash = createHash("sha256").update(source).digest("hex").slice(0, 16);
-    const mod = await importFreshFunctionModule(input.path, source, hash);
+    if ("error" in input.source) throw input.source.error;
+    hash = createHash("sha256").update(input.source.source).digest("hex").slice(0, 16);
+    if (!input.loaded) throw new Error("Pipeline function module was not loaded");
+    if ("error" in input.loaded) throw input.loaded.error;
+    const mod = input.loaded.module as UserFunctionModule;
     const name = typeof mod.name === "string" && mod.name.trim() ? mod.name.trim() : fallbackName;
     const description = typeof mod.description === "string" ? mod.description : "";
     const version = typeof mod.version === "string" || typeof mod.version === "number" ? mod.version : null;
@@ -182,29 +202,8 @@ async function loadFunctionFile(input: {
 }
 
 function isFunctionModule(name: string): boolean {
-  return !name.startsWith(".wingmen-hot-")
+  return !isRuntimeSnapshotName(name)
     && (name.endsWith(".ts") || name.endsWith(".js") || name.endsWith(".mjs"));
-}
-
-async function importFreshFunctionModule(path: string, source: string, hash: string): Promise<UserFunctionModule> {
-  const extension = path.split(".").pop()?.toLowerCase();
-  const loader = extension === "ts" ? "ts" : "js";
-  const transpiler = new Bun.Transpiler({ loader });
-  const compiled = transpiler.transformSync(source);
-  const snapshotPath = join(dirname(path), `.wingmen-hot-${basename(path)}-${hash}-${randomUUID()}.mjs`);
-  let phase = "write";
-  let existsBeforeImport = false;
-  try {
-    await writeFile(snapshotPath, compiled, { flag: "wx" });
-    existsBeforeImport = existsSync(snapshotPath);
-    phase = "import";
-    return await import(pathToFileURL(snapshotPath).href) as UserFunctionModule;
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`${detail} [snapshot phase=${phase} existsBeforeImport=${existsBeforeImport} existsAfterError=${existsSync(snapshotPath)} compiledBytes=${Buffer.byteLength(compiled)} bun=${Bun.version}]`, { cause: error });
-  } finally {
-    await unlink(snapshotPath).catch(() => undefined);
-  }
 }
 
 function functionNameFromFilename(path: string): string {

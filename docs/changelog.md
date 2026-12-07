@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-07 (build 68)
+
+- Stop pipeline function registry loads from creating a new module on every load. Previously each load imported every function file through a new random `.wingmen-hot-*` snapshot. Bun keeps every imported path, plus each sibling filename it re-reads, in a fixed-capacity table that is never freed. With a 384-file functions directory the table filled after about 57 loads, and the next first-time `require()` (for example, launching an agent type for the first time) aborted the server with "Bun has run out of memory".
+- Function modules are now reused while their source and hot-runtime helper graph are unchanged. Unchanged loads only read and hash files: they do no transpile, snapshot write, import or bundle.
+- A changed entry, or a change anywhere in a hot helper's exact bundler input graph, still loads fresh code. Snapshots stay beside their source, so `import.meta`, relative imports and package resolution are unchanged. Snapshots for a directory are written as a batch and removed after import. Concurrent loads are coalesced.
+- Failed modules are cached until their source or helper graph changes, then retried with backoff of 30 seconds doubling to 30 minutes. Stale code is never used as a fallback.
+- Runtime function hashes and existing run pins are unchanged.
+- Plain relative helpers keep their existing shared, process-lifetime module semantics.
+- Bun still keeps every distinct version it has loaded until restart, so growth is now proportional to edits rather than to loads.
+- This does not change or clean up any stored pipeline data. Server source change: needs an operator-authorized restart to take effect.
+
 ## 2026-11-30 (build 67)
 
 - Bound retained Codex transcript snapshots to 16 MiB / 32 entries with idle expiry, oversized-entry bypass and in-flight invalidation protection. Full transcript results and final replies remain available.

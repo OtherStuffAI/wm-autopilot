@@ -3,7 +3,7 @@ import {
   type StaticAssetService,
 } from "./static-assets";
 
-export const STATIC_ASSET_VERSION = "67";
+export const STATIC_ASSET_VERSION = "68";
 
 const SPA_ROUTE_PREFIXES = [
   "/apps",
