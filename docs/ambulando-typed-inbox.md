@@ -9,7 +9,10 @@ shape. The core path, its consumer and ordinary typed chat are unchanged.
 
 * Channel: typed `kind=channel`, metadata `{system_key: "ambulando.inbox", personal_inbox: {schema_version: 1, owner_npub}}`.
 * Grants, exactly two person bundles and no group: the owner `{channel.read, channel.write, channel.manage,
-  channel.grants.read, channel.grants.manage}` and the assigned agent `{channel.read, comment.create}`.
+  channel.grants.read, channel.grants.manage}` and the assigned agent `{channel.read, comment.create,
+  channel.grants.read}`. Tower authorizes `GET …/channels/{c}/grants` with `channel.grants.read`, so the agent needs
+  that read-only ACL permission to verify the channel's privacy. The bundle is pinned, never configurable; the earlier
+  two-permission bundle fails closed as unverifiable until the owner upgrades it.
 * Tables: `inbox_bindings, capture_items, capture_preparations, capture_proposals, proposal_options, capture_selections,
   capture_handoffs`, read and written under `x-nstack-app-data-manifest-version: 3` and sha256
   `45e24eef…900ab`. The agent writes only `capture_preparations`, `capture_proposals` and `proposal_options`
@@ -42,6 +45,14 @@ shape. The core path, its consumer and ordinary typed chat are unchanged.
 * The agent's signing identity is the subscription runtime's stable bot identity (stored or brokered). When the broker
   is used for typed App Data, the signing policy needs an `appDataBindings` entry for this workspace and app
   (`docs/app-data-broker-binding.md`).
-* The grants route needs `channel.grants.read`. The reviewed agent bundle does not hold it, so the strict check
-  currently fails closed with `typed_inbox_grants_unverifiable` until the bundle (or a Tower self-grant read) changes.
+* A 401/403 on the grants read (an agent still holding the old two-permission bundle) is `typed_inbox_grants_unverifiable`:
+  nothing is written and the Inbox is never treated as absent.
+* Typed tables expose no `container_id` filter. Queries use declared indexes only (`owner_actor_id` for the binding,
+  `source_message_id` for the capture, `capture_item_id` + `processing_generation` for preparations, `proposal_id` for
+  options); active captures are listed with an unfiltered, id-ordered read narrowed client-side, so the recovery scan runs
+  at start and then every five minutes while draining runs every 30 seconds.
 * Recovery discovers channels from `ambulando_typed_inbox_targets`, filled by the first owner mention Autopilot serves.
+  A newly assigned agent re-prepares every still-active capture under its own claim; the previous agent's ready proposals
+  belong to the previous assignment.
+* Real-engine evidence lives outside the repo (disposable PostgreSQL plus Tower source); the repository tests use a
+  synthetic typed server that enforces the same index, column, unique, CAS and idempotency rules.

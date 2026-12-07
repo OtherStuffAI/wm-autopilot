@@ -14,15 +14,20 @@ import type { TypedInboxTowerFunctions } from "./backend";
 
 type Row = Record<string, unknown>;
 
+/** Declared indexes (the id tie-breaker is appended) and filterable columns, as the real typed engine enforces them. */
 const INDEXES: Record<string, string[][]> = {
-  inbox_bindings: [["container_id"], ["owner_actor_id"], ["assigned_cos_actor_id"]],
-  capture_items: [["container_id", "disposition", "captured_at"], ["source_message_id"], ["source_thread_id"]],
-  capture_preparations: [["capture_item_id", "processing_generation"], ["status"]],
-  capture_proposals: [["capture_item_id", "processing_generation"], ["source_message_id"]],
-  proposal_options: [["proposal_id"]],
-  capture_selections: [["capture_item_id"]],
-  capture_handoffs: [["capture_item_id"]],
+  inbox_bindings: [[], ["owner_actor_id"], ["assigned_cos_actor_id"]],
+  capture_items: [[], ["source_message_id"], ["source_thread_id"]],
+  capture_preparations: [[], ["capture_item_id", "processing_generation"], ["status"]],
+  capture_proposals: [[], ["capture_item_id", "processing_generation"], ["source_message_id"]],
+  proposal_options: [[], ["proposal_id"]],
+  capture_selections: [[], ["capture_item_id"]],
+  capture_handoffs: [[], ["capture_item_id"]],
 };
+const FILTERABLE = new Set([
+  "id", "owner_actor_id", "assigned_cos_actor_id", "source_message_id", "source_thread_id", "disposition", "captured_at",
+  "capture_item_id", "processing_generation", "status", "proposal_id", "assignment_revision", "assigned_producer_actor_id",
+]);
 const PRODUCER_TABLES = new Set(["capture_preparations", "capture_proposals", "proposal_options"]);
 const INSERT_ONLY = new Set(["capture_proposals", "proposal_options"]);
 
@@ -297,6 +302,7 @@ export class TypedWorld {
     const where = (body.where as Row[]) ?? [];
     const order = ((body.order as Row[]) ?? []).map((o) => String(o.column));
     const eq = where.map((w) => String(w.column));
+    if (where.some((w) => !FILTERABLE.has(String(w.column)))) return [400, { code: "bad_filter" }];
     const ok = (INDEXES[table] ?? []).some((cols) => {
       const full = [...cols, "id"];
       const seq = [...eq, ...order];

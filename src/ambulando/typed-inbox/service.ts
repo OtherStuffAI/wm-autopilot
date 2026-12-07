@@ -63,6 +63,8 @@ export interface TypedInboxServiceDeps {
   ) => Promise<T | null>;
   /** Enabled local agents that could be assigned this subscription's Inbox (the assigned one is found by grants). */
   candidateAgents?: (subscription: TypedInboxSubscription) => string[];
+  /** Minimum time between capture recovery scans per served channel and agent (default 5 minutes). */
+  recoverIntervalMs?: number;
   tower?: TypedInboxTowerFunctions;
   /** Transport for typed App Data requests; defaults to the subscription's Tower transport. */
   appDataFetch?: (context: {
@@ -112,6 +114,8 @@ function localProfile(
 export class TypedInboxService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
+  /** Listing every readable capture is a full table scan, so recovery runs at start and then at a slow cadence. */
+  private readonly recoveredAt = new Map<string, number>();
   private readonly tower: TypedInboxTowerFunctions;
 
   constructor(private readonly deps: TypedInboxServiceDeps) {
@@ -276,9 +280,16 @@ export class TypedInboxService {
             await this.deps.withIdentity(agentNpub, async (identity) => {
               const { intake } = this.build(subscription, identity, channelId);
               // A reassigned or removed agent cannot recover new work, but must still fence its admitted work.
-              await intake.recover(channelId).catch((error) => {
-                if (!isNotAssigned(error)) throw error;
-              });
+              const key = `${subscription.subscriptionId}:${agentNpub}:${channelId}`;
+              const due =
+                Date.now() - (this.recoveredAt.get(key) ?? 0) >=
+                (this.deps.recoverIntervalMs ?? 300_000);
+              if (due) {
+                await intake.recover(channelId).catch((error) => {
+                  if (!isNotAssigned(error)) throw error;
+                });
+                this.recoveredAt.set(key, Date.now());
+              }
               await intake.drain();
             });
           } catch (error) {

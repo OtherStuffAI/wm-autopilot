@@ -111,13 +111,20 @@ export class TypedInboxProducer {
     return this.bind(authority, source);
   }
 
+  /** The owner's single binding, found through the unique `owner_actor_id` index and pinned to this channel. */
+  private async bindingsOf(authority: TypedInboxAuthority): Promise<JsonRecord[]> {
+    return (
+      await this.data.rows("inbox_bindings", [
+        { column: "owner_actor_id", op: "eq", value: authority.ownerActorId },
+      ])
+    ).filter((row) => row.container_id === authority.channelId);
+  }
+
   private async bind(
     authority: TypedInboxAuthority,
     source: VerifiedMessageSource,
   ): Promise<InboxCaptureContext | null> {
-    const bindings = await this.data.rows("inbox_bindings", [
-      { column: "container_id", op: "eq", value: authority.channelId },
-    ]);
+    const bindings = await this.bindingsOf(authority);
     if (!bindings.length) return null;
     if (bindings.length !== 1) throw new AppDataError("inbox_binding_ambiguous");
     const binding = bindings[0]!;
@@ -502,9 +509,7 @@ export class TypedInboxProducer {
   ): Promise<Array<{ item: JsonRecord; stale: JsonRecord | null }>> {
     const authority = await this.authority(channelId);
     if (!authority) return [];
-    const bindings = await this.data.rows("inbox_bindings", [
-      { column: "container_id", op: "eq", value: channelId },
-    ]);
+    const bindings = await this.bindingsOf(authority);
     if (bindings.length !== 1) return [];
     const binding = bindings[0]!;
     if (
@@ -515,23 +520,20 @@ export class TypedInboxProducer {
       binding.runtime_kind !== "autopilot"
     )
       return [];
-    const items = (
-      await this.data.client.rows(
-        "capture_items",
-        [
-          { column: "container_id", op: "eq", value: channelId },
-          { column: "disposition", op: "eq", value: "active" },
-        ],
-        100,
-        [{ column: "captured_at", direction: "asc" }],
+    // `container_id` is not a filterable column of the typed tables and no declared index leads with `disposition`,
+    // so the agent lists the captures it can read (its Inbox channels only) and narrows them here.
+    const items = (await this.data.rows("capture_items", []))
+      .filter(
+        (row) =>
+          row.container_id === channelId &&
+          row.disposition === "active" &&
+          row.created_by_actor_id === authority.ownerActorId &&
+          row.active_selection_id == null &&
+          row.active_handoff_id == null,
       )
-    ).filter(
-      (row) =>
-        row.deleted_at == null &&
-        row.created_by_actor_id === authority.ownerActorId &&
-        row.active_selection_id == null &&
-        row.active_handoff_id == null,
-    );
+      .sort((a, b) =>
+        `${a.captured_at}|${a.id}`.localeCompare(`${b.captured_at}|${b.id}`),
+      );
     const out: Array<{ item: JsonRecord; stale: JsonRecord | null }> = [];
     for (const item of items) {
       // Equality plus this order must be a prefix of the declared [capture_item_id, processing_generation] index.
