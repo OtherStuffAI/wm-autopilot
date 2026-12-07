@@ -117,3 +117,15 @@ export function completedDailyReportWindow(boundaryHourUtc: number, now = Date.n
   const end = Math.floor((now - offset) / day) * day + offset;
   return { since: new Date(end - day).toISOString(), until: new Date(end).toISOString(), reportDate: new Date(end).toISOString().slice(0, 10) };
 }
+
+/** Select the latest completed week ending on the given UTC weekday (Sunday = 0). */
+export function completedWeeklyReportWindow(boundaryHourUtc: number, boundaryWeekdayUtc: number, now = Date.now()) {
+  if (!Number.isInteger(boundaryWeekdayUtc) || boundaryWeekdayUtc < 0 || boundaryWeekdayUtc > 6) {
+    throw new Error("An explicit UTC boundary weekday from 0 through 6 is required.");
+  }
+  const daily = completedDailyReportWindow(boundaryHourUtc, now);
+  const day = 24 * 60 * 60 * 1000;
+  const candidate = new Date(daily.until);
+  const end = candidate.getTime() - ((candidate.getUTCDay() - boundaryWeekdayUtc + 7) % 7) * day;
+  return { since: new Date(end - 7 * day).toISOString(), until: new Date(end).toISOString(), reportDate: new Date(end).toISOString().slice(0, 10) };
+}

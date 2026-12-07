@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { completedDailyReportWindow, readOwnPrivateHistory, sendPrivateReport, type PrivateReportRequest, requirePrivateReportContext } from "./private-report";
+import { completedWeeklyReportWindow, completedDailyReportWindow, readOwnPrivateHistory, sendPrivateReport, type PrivateReportRequest, requirePrivateReportContext } from "./private-report";
 const context = requirePrivateReportContext({ workspace: { workspaceId: "10000000-0000-4000-8000-000000000001", backendBaseUrl: "https://tower.test", sourceAppNpub: "app" }, bot: { npub: "violet", available: true } });
 function fixture(existing = true) {
   const channel = { id: "private", kind: "dm", participant_npubs: ["violet", "parent"] };
@@ -95,4 +95,18 @@ test("daily window uses last completed boundary before, at and after 12Z", () =>
   expect(completedDailyReportWindow(12, Date.parse("2026-11-08T11:59:59Z"))).toHaveProperty("until", "2026-11-07T12:00:00.000Z");
   expect(completedDailyReportWindow(12, Date.parse("2026-11-08T12:00:00Z"))).toHaveProperty("until", "2026-11-08T12:00:00.000Z");
   expect(() => completedDailyReportWindow(24)).toThrow("boundary hour");
+});
+
+test("weekly window ends at the latest completed Monday 20:00 Perth boundary", () => {
+  for (const now of ["2026-12-07T12:00:00Z", "2026-12-07T12:00:01Z", "2026-12-13T23:00:00Z"]) {
+    expect(completedWeeklyReportWindow(12, 1, Date.parse(now))).toEqual({
+      since: "2026-11-30T12:00:00.000Z", until: "2026-12-07T12:00:00.000Z", reportDate: "2026-12-07",
+    });
+  }
+  expect(completedWeeklyReportWindow(12, 1, Date.parse("2026-12-07T11:59:59Z"))).toEqual({
+    since: "2026-11-23T12:00:00.000Z", until: "2026-11-30T12:00:00.000Z", reportDate: "2026-11-30",
+  });
+  expect(completedWeeklyReportWindow(12, 1, Date.parse("2027-01-04T12:00:00Z")).since).toBe("2026-12-28T12:00:00.000Z");
+  expect(() => completedWeeklyReportWindow(12, 7)).toThrow("weekday");
+  expect(() => completedWeeklyReportWindow(24, 1)).toThrow("hour");
 });
