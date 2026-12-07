@@ -192,9 +192,16 @@ async function importFreshFunctionModule(path: string, source: string, hash: str
   const transpiler = new Bun.Transpiler({ loader });
   const compiled = transpiler.transformSync(source);
   const snapshotPath = join(dirname(path), `.wingmen-hot-${basename(path)}-${hash}-${randomUUID()}.mjs`);
+  let phase = "write";
+  let existsBeforeImport = false;
   try {
     await writeFile(snapshotPath, compiled, { flag: "wx" });
+    existsBeforeImport = existsSync(snapshotPath);
+    phase = "import";
     return await import(pathToFileURL(snapshotPath).href) as UserFunctionModule;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`${detail} [snapshot phase=${phase} existsBeforeImport=${existsBeforeImport} existsAfterError=${existsSync(snapshotPath)} compiledBytes=${Buffer.byteLength(compiled)} bun=${Bun.version}]`, { cause: error });
   } finally {
     await unlink(snapshotPath).catch(() => undefined);
   }

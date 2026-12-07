@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { builtinPipelineFunctions } from "./functions";
@@ -21,6 +21,24 @@ afterEach(() => {
 });
 
 describe("loadPipelineFunctionRegistry", () => {
+  test("reports bounded snapshot diagnostics on import failure and cleans up", async () => {
+    const coreDir = join(tempDir, "core-functions");
+    mkdirSync(coreDir, { recursive: true });
+    writeFileSync(join(coreDir, "broken.ts"), `throw new Error("fixture import failure");`);
+
+    const loaded = await loadPipelineFunctionRegistry(null, {}, { coreFunctionsDirectory: coreDir });
+    const record = loaded.records.find((entry) => entry.path?.endsWith("broken.ts"));
+
+    expect(record?.status).toBe("error");
+    expect(record?.error).toContain("fixture import failure");
+    expect(record?.error).toContain("phase=import");
+    expect(record?.error).toContain("existsBeforeImport=true");
+    expect(record?.error).toContain("existsAfterError=true");
+    expect(record?.error).toContain(`bun=${Bun.version}`);
+    expect(record?.error).toMatch(/compiledBytes=\d+/);
+    expect(readdirSync(coreDir)).toEqual(["broken.ts"]);
+  });
+
   test("loads user-defined functions from the pipeline root", async () => {
     const functionsDir = join(tempDir, "pipelines", "users", "alpha-beta-gamma", "functions");
     mkdirSync(functionsDir, { recursive: true });
