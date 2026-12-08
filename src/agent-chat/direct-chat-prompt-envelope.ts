@@ -1,3 +1,4 @@
+import { AMBULANDO_OPERATING_BOOTSTRAP } from "./ambulando-operating-bootstrap";
 import { goalContextSection, type GoalDispatchContext } from './goal-dispatch-context';
 import { artefactContextSection } from "./artefact-dispatch-context";
 import { budgetDirectChatHistory } from "./direct-chat-history-budget";
@@ -111,7 +112,7 @@ export function buildInitialDirectChatEnvelope(input: {
   goalContext?: GoalDispatchContext;
 }): string {
   return [
-    '# Metadata', '', json({ ...input.metadata, guidance: FINAL_RESPONSE_GUIDANCE }),
+    AMBULANDO_OPERATING_BOOTSTRAP, '', '# Metadata', '', json({ ...input.metadata, guidance: FINAL_RESPONSE_GUIDANCE }),
     '', '# History', '', historySection(input.history),
     ...artefactContextSection(input.prompts),
     ...goalContextSection(input.goalContext),

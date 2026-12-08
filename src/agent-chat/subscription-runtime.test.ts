@@ -3068,18 +3068,15 @@ describe('WorkspaceSubscriptionManager', () => {
     expect(saved?.recentSseEvents.some((item) => item.eventType === 'flightdeck_pg.audience_changed')).toBe(true);
   });
 
-  describe('typed Inbox intake hook', () => {
+  describe('personal Inbox channel mentions use ordinary chat dispatch', () => {
     async function runInboxEvent(input: {
       channelMetadata: Record<string, unknown>;
-      offerResult: { handled: boolean; outcome: string };
-      handler?: 'absent';
       unsignedInstruction?: boolean;
     }) {
       const dbPath = makeTempDb();
       const liveController = new AbortController();
       const instanceIdentity = makeInstanceIdentity();
       const signer = makeSignedInstructionIdentity();
-      const offers: Array<{ channelId: string; agentNpub: string; messageId: string }> = [];
       const directCalls: string[] = [];
       const body = '@[Builder](mention:agent:npub1Builder) Remember to call the accountant';
       const event = {
@@ -3120,13 +3117,6 @@ describe('WorkspaceSubscriptionManager', () => {
           next_cursor: null,
         }),
       });
-      if (input.handler !== 'absent') manager.setTypedInbox({
-        offer: async (call: { channelId: string; identity: { botNpub: string }; message: { id: string } }) => {
-          offers.push({ channelId: call.channelId, agentNpub: call.identity.botNpub, messageId: call.message.id });
-          if (input.offerResult.handled) liveController.abort();
-          return input.offerResult;
-        },
-      } as never);
       await seedLegacySharedSubscription(manager, store, { managedByNpub: 'npub1manager', packageJson: makeConnectPackageForWorkspace('workspace-1', 'npub1workspaceservice') });
       const imported = await manager.importAgentConnectPackage({
         managedByNpub: 'npub1manager',
@@ -3142,46 +3132,20 @@ describe('WorkspaceSubscriptionManager', () => {
       await (manager as unknown as {
         runFlightDeckPgLiveEventLoop: (subscriptionId: string, signal: AbortSignal, isStartupReload: boolean) => Promise<void>;
       }).runFlightDeckPgLiveEventLoop(imported.subscription.subscriptionId, liveController.signal, false).finally(() => clearInterval(stopWhenRecorded));
-      return { offers, directCalls, history: store.getBySubscriptionId(imported.subscription.subscriptionId)?.recentDispatches ?? [], ownerNpub: signer.npub };
+      return { directCalls, history: store.getBySubscriptionId(imported.subscription.subscriptionId)?.recentDispatches ?? [], ownerNpub: signer.npub };
     }
-
-    test('routes an owner mention in an Inbox channel to typed intake instead of the ordinary chat reply', async () => {
-      const probe = await runInboxEvent({
-        channelMetadata: { system_key: 'ambulando.inbox', personal_inbox: { schema_version: 1, owner_npub: 'OWNER_NPUB' } },
-        offerResult: { handled: true, outcome: 'admitted' },
-      });
-      expect(probe.offers).toEqual([{ channelId: 'channel-1', agentNpub: 'npub1Builder', messageId: 'message-inbox-1' }]);
-      expect(probe.directCalls).toEqual([]);
-      expect(probe.history.some((entry) => entry.suppressionReason === 'typed_inbox_intake')).toBe(true);
-    });
 
     const inboxMetadata = { system_key: 'ambulando.inbox', personal_inbox: { schema_version: 1, owner_npub: 'OWNER_NPUB' } };
 
-    test.each([
-      ['no typed handler is installed', { handler: 'absent' as const, offerResult: { handled: false, outcome: 'not_inbox_channel' } }, 'typed_inbox_unavailable'],
-      ['the Inbox manifest is not approved yet', { offerResult: { handled: true, outcome: 'not_installed' } }, 'typed_inbox_intake'],
-      ['the intake refuses the capture', { offerResult: { handled: true, outcome: 'refused' } }, 'typed_inbox_intake'],
-      ['the owner instruction carries no valid signature', { unsignedInstruction: true, offerResult: { handled: false, outcome: 'not_inbox_channel' } }, 'typed_inbox_unverified_instruction'],
-    ])('fails closed instead of answering in ordinary chat when %s', async (_name, extra, reason) => {
-      const probe = await runInboxEvent({ channelMetadata: inboxMetadata, ...extra });
-      expect(probe.directCalls).toEqual([]);
-      expect(probe.history.find((entry) => entry.suppressionReason === reason)).toBeDefined();
+    test('hands an owner mention in an Inbox channel to the ordinary chat runtime like any channel', async () => {
+      const probe = await runInboxEvent({ channelMetadata: inboxMetadata });
+      expect(probe.directCalls).toEqual(['message-inbox-1']);
+      expect(probe.history.some((entry) => String(entry.suppressionReason ?? '').startsWith('typed_inbox'))).toBe(false);
     });
 
-    test('an Inbox channel mention by someone other than the owner is not claimed by the typed intake', async () => {
-      const probe = await runInboxEvent({
-        channelMetadata: { ...inboxMetadata, personal_inbox: { schema_version: 1, owner_npub: 'npub1someoneelse' } },
-        handler: 'absent',
-        offerResult: { handled: false, outcome: 'not_inbox_channel' },
-      });
+    test('hands an ordinary channel mention to the ordinary chat runtime unchanged', async () => {
+      const probe = await runInboxEvent({ channelMetadata: {} });
       expect(probe.directCalls).toEqual(['message-inbox-1']);
-    });
-
-    test('leaves an ordinary typed channel mention to the ordinary chat runtime', async () => {
-      const probe = await runInboxEvent({ channelMetadata: {}, offerResult: { handled: false, outcome: 'not_inbox_channel' } });
-      expect(probe.offers).toHaveLength(1);
-      expect(probe.directCalls).toEqual(['message-inbox-1']);
-      expect(probe.history.some((entry) => entry.suppressionReason === 'typed_inbox_intake')).toBe(false);
     });
   });
 

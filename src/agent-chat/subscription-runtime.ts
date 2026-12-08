@@ -11,9 +11,6 @@ import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { nip19, verifyEvent, type Event as NostrEvent } from 'nostr-tools';
 import { getNostrTagValue, isNostrEventLike, verifyFlightDeckPgInstructionSignature } from './instruction-signature';
-import type { TypedInboxService } from '../ambulando/typed-inbox/service';
-import type { TypedInboxIntakeResult } from '../ambulando/typed-inbox/intake';
-import { isOwnerInboxMessage } from '../ambulando/typed-inbox/contract';
 import { normaliseNpub } from '../identity/npub-utils';
 import { generateBotKey } from '../identity/bot-key-manager';
 import { createBrokeredAgentIdentity } from '../identity/brokered-agent-identity';
@@ -2838,21 +2835,6 @@ export class WorkspaceSubscriptionManager {
   private freshAppRuntime: {stop(subscriptionId:string):void}|null=null;
   setFreshAppRuntime(runtime:{stop(subscriptionId:string):void}):void{this.freshAppRuntime=runtime;}
 
-  private typedInbox: TypedInboxService | null = null;
-  setTypedInbox(typedInbox: TypedInboxService | null): void {
-    this.typedInbox = typedInbox;
-  }
-
-  /** Runs `fn` with the agent's current signing identity, wiping any per-call key copy afterwards. */
-  async withBotIdentity<T>(botNpub: string, fn: (identity: RuntimeBotIdentity) => Promise<T>): Promise<T | null> {
-    const identity = await this.resolveStoredBotIdentity(botNpub);
-    if (!identity) return null;
-    try {
-      return await fn(identity);
-    } finally {
-      if ('botSecret' in identity && identity.botSecret !== this.getInstanceIdentity()?.secretKey) identity.botSecret.fill(0);
-    }
-  }
 
   async startupReload(): Promise<void> {
     const records = this.store.listStartupCandidates();
@@ -4840,28 +4822,6 @@ export class WorkspaceSubscriptionManager {
     }
   }
 
-  /** Offers an owner's mention to the typed Inbox intake; null when no single local agent is mentioned. */
-  private async offerTypedInbox(input: {
-    record: WorkspaceSubscriptionRecord;
-    channel: FlightDeckPgChannel;
-    channelId: string;
-    message: FlightDeckPgMessage;
-    mentionedProfiles: AgentDefinitionRecord[];
-  }): Promise<TypedInboxIntakeResult | null> {
-    const typedInbox = this.typedInbox;
-    const agent = input.mentionedProfiles.length === 1 ? input.mentionedProfiles[0]! : null;
-    if (!typedInbox || !agent) return null;
-    const result = await this.withBotIdentity(agent.botNpub, (identity) =>
-      typedInbox.offer({
-        subscription: input.record,
-        identity,
-        channelId: input.channelId,
-        channel: input.channel,
-        message: input.message,
-      }));
-    return result;
-  }
-
   private async handleFlightDeckPgChatEvent(
     record: WorkspaceSubscriptionRecord,
     event: FlightDeckPgEvent,
@@ -4995,49 +4955,6 @@ export class WorkspaceSubscriptionManager {
         const mentionedProfiles = this.agentStore
           .listByWorkspaceAndBot(this.getEffectiveWorkspaceNpub(record), record.botNpub)
           .filter((agent) => mentionedAgentNpubs.includes(agent.botNpub));
-        const typedInboxAgents = (localAudience.length > 0 ? localAudience : mentionedProfiles)
-          .filter((profile) => mentionedAgentNpubs.includes(profile.botNpub));
-        const typedInboxResult = this.typedInbox && directSignature.ok && hydrated.channel
-          ? await this.offerTypedInbox({
-            record,
-            channel: hydrated.channel,
-            channelId,
-            message,
-            mentionedProfiles: typedInboxAgents,
-          })
-          : null;
-        // A recognized owner Inbox never falls back to ordinary chat: the agent cannot write there and a plain reply
-        // would bypass the structured proposal. Missing handler, unverified instruction or no single agent all suppress.
-        const ownerInbox = isOwnerInboxMessage(hydrated.channel, channelId, directActorNpub);
-        const typedInboxSuppressed = typedInboxResult?.handled === true || ownerInbox;
-        if (typedInboxSuppressed) {
-          const typedInboxReason = typedInboxResult?.handled
-            ? 'typed_inbox_intake'
-            : !this.typedInbox
-              ? 'typed_inbox_unavailable'
-              : !directSignature.ok
-                ? 'typed_inbox_unverified_instruction'
-                : 'typed_inbox_unavailable';
-          return this.appendDispatchHistory(record, {
-            at: new Date().toISOString(),
-            kind: 'chat',
-            action: 'chat_direct_suppressed',
-            agentId: typedInboxAgents[0]?.agentId ?? 'unresolved-agent-target',
-            sessionId: null,
-            recordId: message.id,
-            bindingId: message.thread_id ?? message.thread_source_message_id ?? message.id,
-            bindingType: 'thread',
-            status: 'suppressed',
-            suppressionReason: typedInboxReason,
-            sourceLabel,
-            details: {
-              channel_id: channelId,
-              typed_inbox_outcome: typedInboxResult?.outcome ?? null,
-              typed_inbox_code: typedInboxResult?.code ?? null,
-              source: 'flightdeck_pg',
-            },
-          });
-        }
         const direct = await this.chatRuntime.handleDirectChat({
           subscription: record,
           botIdentity: runtime.botIdentity,
