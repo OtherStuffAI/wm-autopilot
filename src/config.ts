@@ -102,6 +102,9 @@ const OPENROUTER_KIMI_K3_MODEL = "openrouter/moonshotai/kimi-k3";
 // the `models.harnesses` instance setting (see src/settings/harness-models.ts).
 const CODEX_MODEL_OPTIONS = [
   DEFAULT_MODEL_OPTION,
+  "gpt-6.2-sol",
+  "gpt-6.2-astra",
+  "gpt-6.1-terra",
   "gpt-6.1-sol",
   "gpt-6-astra",
   "gpt-6-sol",
