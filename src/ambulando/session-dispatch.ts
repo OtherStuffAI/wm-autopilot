@@ -1,3 +1,4 @@
+import { AMBULANDO_OPERATING_BOOTSTRAP } from "../agent-chat/ambulando-operating-bootstrap";
 import type { AgentType } from "../agent-types";
 import type { SessionDispatchService } from "../session-dispatch/session-dispatch-service";
 import type { SessionDispatchStore } from "../session-dispatch/session-dispatch-store";
@@ -72,7 +73,7 @@ export class AmbulandoSessionDispatch {
     const prompt =
       inboxContext && this.personalInbox
         ? this.personalInbox.buildPreparationPrompt(inboxContext, source)
-        : source.body;
+        : `${AMBULANDO_OPERATING_BOOTSTRAP}\n\n${source.body}`;
     const record = await this.service.createForApp(
       {
         agent: profile.agentType,

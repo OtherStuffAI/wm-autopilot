@@ -362,7 +362,8 @@ describe("AmbulandoSessionDispatch Personal Inbox structured completion", () => 
     };
     await h.dispatch.submit("intent-chat", ordinarySource);
     expect(h.dispatchRecords[0].reportingContext.completionMode).toBe("chat_reply");
-    expect(h.dispatchRecords[0].prompt).toBe("Hello Rick in #general");
+    expect(h.dispatchRecords[0].prompt).toStartWith("Step 1: Load “Working with Ambulando and NStack”");
+    expect(h.dispatchRecords[0].prompt).toEndWith("Hello Rick in #general");
     h.dispatchRecords[0].terminalStatus = "completed";
     h.dispatchRecords[0].terminalMessage = "Hi Pete!";
     const res = await h.dispatch.reconcile("intent-chat");
