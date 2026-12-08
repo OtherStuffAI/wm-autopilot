@@ -49,14 +49,16 @@ those semantics. The emulation is not a live Tower run.
 * Add an `appDataBindings` entry for the Inbox agent profile, workspace and data app to its signing policy and reissue the
   agent's sessions (`docs/app-data-broker-binding.md`).
 * Restart Autopilot so the `app_data` tool, the broker route and the removal of the typed intake take effect.
-* An existing channel whose `context_prompt` is empty is repaired by the owner's Ambulando client, which re-reads the channel
-  and writes only while the prompt is still blank. This narrows but does not close the race with a concurrent owner edit:
-  Tower's channel `PATCH` has no precondition and the serialized channel `row_version` is a constant `1`, so there is no
-  atomic compare-and-set. Closing it needs an additive Tower change (see the task plan); until then do not describe the
-  repair as revision-safe. On channel `a075452d` only the owner actor holds `channel.manage`; the agent has no delegation.
+* An existing channel whose `context_prompt` is empty is repaired by the owner's Ambulando client with a conditional write: it reads the
+  channel, sends the version as `expected_row_version`, and Tower applies the metadata merge and the write under that check (409
+  `channel_version_conflict` when the channel changed, after which the client re-reads and never overwrites a saved prompt). This needs a
+  Tower that advertises `concurrency.conditional_patch = "expected_row_version"` on channel GET/PATCH (NStack `28a0a09`/`b3cf4d0`,
+  not live until that Tower is deployed). Against an older Tower the client skips the repair rather than writing unconditionally.
+  On channel `a075452d` only the owner actor holds `channel.manage`; the agent has no delegation.
 
 ## Core-app (non-typed) Personal Inbox
 
 `src/ambulando/personal-inbox.ts` still carries a bundled prompt and structured-output publisher for the fresh app
 consumer (`AmbulandoRuntime`, wired through `AmbulandoSessionDispatch`). It serves core-installed workspaces, not typed
-ones, and is retained until the migration in the task plan is approved.
+ones, and is retained. Read-only inventory (2026-12-08): the live consumer store holds no enrollments, so it currently serves no workspace here.
+The compatible migration plan is a separate piece of work (core-variant defaults and `app_data` core namespace first, removal last).

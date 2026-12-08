@@ -16,6 +16,8 @@ import {
 
 /** Tower rejects a channel `agent_chat.context_prompt` longer than 8000 characters. */
 const CONTEXT_PROMPT_MAX = 8_000;
+/** SHA-256 of the defaults document, pinned identically by the Android and Mac client test suites. */
+const CLIENT_BUNDLED_DEFAULTS_SHA256 = "bfce448f2b0d506a0ea665908a5195da3ccaf0a76c675a3c551ad26b4c8b929d";
 const defaults = readFileSync(resolve(import.meta.dir, "../../docs/ambulando-inbox-channel-defaults.md"), "utf8").trim();
 
 const ctx: InboxCaptureContext = {
@@ -64,6 +66,14 @@ describe("Inbox channel defaults", () => {
   test("fit the channel context prompt limit and name the pinned manifest digest", () => {
     expect(defaults.length).toBeLessThanOrEqual(CONTEXT_PROMPT_MAX);
     expect(defaults).toContain("45e24eefaab6f24fc589305d70531112219c2b22a18248d0bbec7d05f65900ab");
+  });
+
+  test("the document bytes match the copies bundled by the Android and Mac clients", () => {
+    // Android (core/src/main/resources/inbox/inbox-channel-defaults.md) and Mac
+    // (AmbulandoCore/TypedInbox/Resources/inbox-channel-defaults.md) pin this same digest in their own tests. Change it in all
+    // three places together; a drifted copy fails whichever repository holds it.
+    const bytes = readFileSync(resolve(import.meta.dir, "../../docs/ambulando-inbox-channel-defaults.md"));
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(CLIENT_BUNDLED_DEFAULTS_SHA256);
   });
 
   test("the builder script derives the same ids and digest as the contract implementation", () => {
