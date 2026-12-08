@@ -212,6 +212,29 @@ export async function readCapabilityIdentity(
   };
 }
 
+export interface ApprovedAppDataBinding {
+  workspaceId: string;
+  appNpub: string;
+  origin: string;
+}
+
+/** App Data namespaces the broker currently authorizes this session to sign for (live workspace, current approval). */
+export async function readApprovedAppDataBindings(
+  context: CapabilityClientContext = capabilityClientContextFromEnv(),
+): Promise<ApprovedAppDataBinding[]> {
+  const fetchImpl = context.fetch ?? globalThis.fetch;
+  const url = `${context.wingmanUrl}/api/mcp/capabilities/app-data-bindings?sessionId=${encodeURIComponent(context.sessionId)}`;
+  const response = await fetchImpl(url, {
+    headers: {
+      authorization: `Bearer ${context.capabilityToken}`,
+      "x-wingman-capability-nonce": randomUUID(),
+    },
+  });
+  if (!response.ok) throw await capabilityFailure(response, "App Data bindings request");
+  const body = await response.json() as { bindings?: ApprovedAppDataBinding[] };
+  return Array.isArray(body.bindings) ? body.bindings : [];
+}
+
 export async function capabilityNip98Fetch(
   targetUrl: string,
   init: RequestInit = {},

@@ -19,6 +19,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 
 import { startCapabilityRefreshLoop } from "./capability-client";
 import { registerWingmanTool } from "./register-tool";
+import { appDataSchema, appDataDescription, handleAppData } from "./tools/app-data";
 
 import {
   signNip98Schema,
@@ -252,6 +253,9 @@ const server = new McpServer({
   name: "wingman",
   version: "1.0.0",
 });
+
+// ---- app_data ----
+registerWingmanTool(server, "app_data", appDataDescription, appDataSchema, (params) => handleAppData(params));
 
 // ---- sign_nip98 ----
 registerWingmanTool(server, "sign_nip98", signNip98Description, signNip98Schema, (params) =>

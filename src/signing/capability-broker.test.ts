@@ -1276,3 +1276,38 @@ describe("App Data broker wire boundary", () => {
     expect((await call("/api/mcp/capabilities/nip98", token, { sessionId: "session-a", url: `https://tower.example${prefix}/records`, method: "GET" })).status).toBe(403);
   });
 });
+
+describe("App Data binding discovery", () => {
+  const workspaceId = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9";
+  const appNpub = nip19.npubEncode("12".repeat(32));
+  const binding = { workspaceId, appNpub, origin: "https://tower.example" };
+  let approved = true;
+
+  function listBindings(token: string) {
+    const url = new URL("http://localhost/api/mcp/capabilities/app-data-bindings?sessionId=session-a");
+    return broker.handle(new Request(url.toString(), {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}`, "x-wingman-capability-nonce": crypto.randomUUID() },
+    }), url, "GET")!;
+  }
+
+  beforeEach(() => {
+    approved = true;
+    broker = createBroker({ authorizeAppDataBinding: () => approved });
+    sessions.get("session-a")!.metadata = { flightdeckWorkspaceId: workspaceId } as never;
+  });
+  afterEach(() => { sessions.get("session-a")!.metadata = undefined; });
+
+  test("lists only bindings for the live workspace that are still approved", async () => {
+    const foreign = { ...binding, workspaceId: crypto.randomUUID() };
+    const token = issue("session-a", ownerA, { appDataBindings: [binding, foreign] }).token;
+    expect(await (await listBindings(token))!.json()).toEqual({ bindings: [binding] });
+    approved = false;
+    expect(await (await listBindings(token))!.json()).toEqual({ bindings: [] });
+  });
+
+  test("lists nothing without an explicit binding and refuses a missing bearer", async () => {
+    expect(await (await listBindings(issue("session-a", ownerA).token))!.json()).toEqual({ bindings: [] });
+    expect((await listBindings(""))!.status).toBeGreaterThanOrEqual(401);
+  });
+});

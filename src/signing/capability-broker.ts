@@ -604,6 +604,9 @@ export class CapabilityBroker {
     if (method === "GET" && url.pathname === "/api/mcp/capabilities/identity") {
       return await this.handleIdentity(request);
     }
+    if (method === "GET" && url.pathname === "/api/mcp/capabilities/app-data-bindings") {
+      return await this.handleAppDataBindings(request);
+    }
     if (method === "GET" && url.pathname === "/api/mcp/capabilities/workspace-encryption/status") {
       return await this.handleWorkspaceE1Status(request);
     }
@@ -757,6 +760,19 @@ export class CapabilityBroker {
       botPubkeyHex: authorized.capability.botPubkeyHex,
       ownerNpub: authorized.capability.ownerNpub,
     });
+  }
+
+  /** Read-only list of the App Data namespaces this session may sign for right now (live workspace, current approval). */
+  private async handleAppDataBindings(request: Request): Promise<Response> {
+    const sessionId = new URL(request.url).searchParams.get("sessionId")?.trim() ?? "";
+    const authorized = await this.authorize(request, "nip98.sign", sessionId);
+    if (authorized instanceof Response) return authorized;
+    const workspaceId = this.deps.getSession(authorized.capability.sessionId)?.metadata?.flightdeckWorkspaceId;
+    const bindings = (authorized.capability.policy.appDataBindings ?? []).filter((binding) =>
+      binding.workspaceId === workspaceId
+      && this.deps.authorizeAppDataBinding?.(binding, authorized.capability.profileId ?? null) === true);
+    this.audit(authorized.capability, "nip98.sign", "allowed", "list approved App Data bindings");
+    return Response.json({ bindings });
   }
 
   private async handleReissueAdopt(request: Request): Promise<Response> {

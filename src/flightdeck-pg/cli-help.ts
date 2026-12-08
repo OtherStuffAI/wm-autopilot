@@ -3,12 +3,24 @@ import { contextCliHelp } from "./context-cli.ts";
 export function usageText(): string {
   return `${contextCliHelp}
 
-Wingman Flight Deck PG CLI
+Ambulando Flight Deck CLI (wingman compatible)
 
 Usage:
   bun clis/wingman.ts flightdeck context --json
   bun clis/wingman.ts flightdeck status --json
+  ambulando flightdeck scopes list --workspace <workspace-id> --json
+  ambulando flightdeck channels list --workspace <workspace-id> --scope <scope-id> --json
+  ambulando flightdeck channel show <channel-id> --workspace <workspace-id> --json
+  ambulando flightdeck message show <message-id> --workspace <workspace-id> --json
+    Resolves channel#message chat references to their canonical thread.
+  ambulando flightdeck threads list --workspace <workspace-id> --channel <channel-id> --json
+  ambulando flightdeck docs list --workspace <workspace-id> --channel <channel-id> --json
+  ambulando flightdeck files list --workspace <workspace-id> --channel <channel-id> --json
+  ambulando flightdeck attachment download <storage-id> --message <message-id> --workspace <workspace-id> --out ./image.png --json
+    Verifies source-message attachment membership, uses authenticated storage, refuses overwrite.
+    Then use the harness image reader on the saved path (Claude Read; Codex view_image).
   bun clis/wingman.ts flightdeck workspaces list --json
+    Global workspace listing may be denied in a bound session. Discover channels inside its workspace/scope instead.
   bun clis/wingman.ts flightdeck tasks list --workspace <workspace-id> --channel <channel-id> [--cursor <opaque-cursor>] [--limit 100] --json
   bun clis/wingman.ts flightdeck task show <task-id> --workspace <workspace-id> --json
   bun clis/wingman.ts flightdeck task comment <task-id> --workspace <workspace-id> --body "..." --json

@@ -1,3 +1,4 @@
+import { AMBULANDO_OPERATING_BOOTSTRAP } from "../agent-chat/ambulando-operating-bootstrap";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -512,6 +513,7 @@ export function buildInboxPreparationPrompt(
   const skillMarkdown = loadProcessingInboxSkill(ctx.skillVersion);
   const canonicalExample = loadCanonicalProposalExample();
   return [
+    AMBULANDO_OPERATING_BOOTSTRAP,
     `Follow the bundled authoritative Ambulando Processing Inbox skill below (declared version: ${ctx.skillVersion}, contract: ${PERSONAL_INBOX_CONTRACT}).`,
     `Completion mode: structured_inbox_proposal.`,
     `Do NOT execute proposed work, do NOT create tasks or speculative documents, and do NOT post raw JSON to chat.`,

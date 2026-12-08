@@ -6,7 +6,7 @@ import { runForgejoCli } from '../src/forgejo/cli';
 import { runDispatchCli } from './dispatch';
 
 function usage(): never {
-  console.log(`Wingman CLI
+  console.log(`Ambulando CLI (wingman compatible)
 
 Usage:
   bun clis/wingman.ts flightdeck <command> [options]
@@ -19,7 +19,7 @@ Usage:
 
 The retired board/sync command path has been removed from production CLI handling.
 Use the PG-native Flight Deck command group instead.`);
-  process.exit(1);
+  process.exit(0);
 }
 
 async function main() {
@@ -27,6 +27,7 @@ async function main() {
     return;
   }
   const [command, ...rest] = process.argv.slice(2);
+  if (!command || command === '--help' || command === 'help') usage();
   if (command === 'session' && rest[0] === 'queue') {
     process.exit(await runSessionQueueCli(rest.slice(1)));
   }
@@ -40,7 +41,7 @@ async function main() {
     });
     process.exit(result.exitCode);
   }
-  if (command !== 'flightdeck') usage();
+  if (command !== 'flightdeck') throw new Error(`Unknown command: ${command}. Use ambulando --help.`);
   const result = await runFlightDeckPgCli(rest, {
     stdout: (text) => console.log(text),
     stderr: (text) => console.error(text),

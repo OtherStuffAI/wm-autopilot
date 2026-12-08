@@ -2,6 +2,13 @@
 
 ## 2026-12-08
 
+- Add the Ambulando CLI entrypoint while preserving Wingman commands.
+- Require the shared Ambulando/NStack operating skill in managed Agent Direct and Personal Inbox bootstrap prompts.
+- Expose channel navigation and authenticated source-message attachment downloads in CLI help.
+
+
+## 2026-12-08
+
 - Direct Chat turns now time out on silence rather than on a fixed 5 minutes. A turn fails only after 5 minutes (`DIRECT_CHAT_IDLE_TIMEOUT_MS`) with no new session activity: new transcript cards, growing commentary, and tool calls and results all reset the clock. A 60 minute hard ceiling (`DIRECT_CHAT_MAX_TURN_MS`) stops a runaway turn. A session that exits or crashes fails the accepted-turn wait immediately.
 - The submission lease now covers readiness plus the full ceiling, so a long turn no longer lets its lease lapse or allows a duplicate turn. Idle, ceiling and lease come from one module (`direct-chat-wait-policy.ts`); the duplicate constants are gone.
 - A turn that timed out (now classed `session_wait_timeout`) is revived by the delivery reconciler when its session later produces a final reply, and that reply is published as the reply, not as commentary. Turns superseded by a fresh human message, or followed by a newer turn in the same thread, are never revived. Revival is limited to timeouts within the last ceiling window.

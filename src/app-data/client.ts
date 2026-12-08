@@ -76,6 +76,11 @@ export function bindingKey(binding: AppRuntimeBinding): string {
   ]);
 }
 
+/** The only paths beneath an App Data namespace a data client or agent adapter may call; never approval, manifest or install routes. */
+export function isAppDataSuffix(suffix: string): boolean {
+  return /^(?:\/capabilities|\/resources\/(?:graph|transaction|[a-f0-9-]{36}\/grants)|\/sync|\/batch|\/tables\/[a-z][a-z0-9_]{0,62}\/(?:query|rows\/[a-zA-Z0-9_-]{1,128}(?:\/objects(?:\/[a-f0-9-]{36})?|\/history\?after_version=[0-9]{1,19}&limit=100|\/edit-sessions(?:\/acquire|\/[a-f0-9-]{36}\/(?:renew|release))?)?))$/.test(suffix);
+}
+
 /** Generic fresh-only transport. No install, legacy probing, raw keys, redirects or inferred namespace. */
 export class AppDataClient {
   readonly binding: Readonly<AppRuntimeBinding>;
@@ -148,9 +153,7 @@ export class AppDataClient {
     // Never expose approval, manifest mutation or arbitrary signing through this data client.
     if (
       !(core && method === "GET" && suffix === "/authority") &&
-      (!/^(?:\/capabilities|\/resources\/(?:graph|transaction|[a-f0-9-]{36}\/grants)|\/sync|\/batch|\/tables\/[a-z][a-z0-9_]{0,62}\/(?:query|rows\/[a-zA-Z0-9_-]{1,128}(?:\/objects(?:\/[a-f0-9-]{36})?|\/history\?after_version=[0-9]{1,19}&limit=100|\/edit-sessions(?:\/acquire|\/[a-f0-9-]{36}\/(?:renew|release))?)?))$/.test(
-        suffix,
-      ) ||
+      (!isAppDataSuffix(suffix) ||
         !["GET", "POST", "PATCH", "DELETE"].includes(method))
     )
       throw new AppDataError("invalid_app_request");

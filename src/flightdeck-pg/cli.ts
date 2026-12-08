@@ -223,6 +223,7 @@ async function dispatch(client: FlightDeckPgClient, args: string[], flags: FlagM
   if (area === 'workspace' && action === 'me') return await client.workspaceMe(requiredArg(id, 'workspace id'));
 
   const workspaceId = requiredValue(flags, defaults, '--workspace', 'workspace id');
+  if (area === "message" && action === "show") return client.showMessage(workspaceId, requiredArg(id, "message id"));
   if (area === 'scopes' && action === 'list') return await client.listScopes(workspaceId);
   if (area === 'scope' && action === 'show') return await client.showScope(workspaceId, requiredArg(id ?? defaults.scopeId, 'scope id'));
   if (area === 'channels' && action === 'list') return await client.listChannels(workspaceId, requiredValue(flags, defaults, '--scope', 'scope id'), limit);
@@ -272,6 +273,8 @@ async function dispatch(client: FlightDeckPgClient, args: string[], flags: FlagM
   if (area === 'doc' && action === 'reply') return await client.replyDoc(workspaceId, requiredArg(id, 'doc id'), requiredFlag(flags, '--body', 'body'), stringFlag(flags, '--comment'), mentionsFlag(flags).mentions);
   if (area === 'files' && action === 'list') return await client.listFiles(workspaceId, requiredValue(flags, defaults, '--channel', 'channel id'), limit, stringFlag(flags, '--cursor'));
   if (area === 'file' && action === 'upload') return await client.uploadFile(workspaceId, requiredValue(flags, defaults, '--channel', 'channel id'), requiredFlag(flags, '--path', 'path'), stringFlag(flags, '--content-type'));
+  if (area === "attachment" && action === "download") return client.downloadAttachment(workspaceId,
+    requiredFlag(flags, "--message", "source message id"), requiredArg(id, "storage object id"), requiredFlag(flags, "--out", "output path"));
   if (area === 'attachment' && ['blossom', 'publish', 'unpublish'].includes(action || '')) {
     if (action === 'publish' && !flags.has('--public')) throw new Error('--public is required to acknowledge anonymous downloading and copying.');
     return await client.attachmentBlossom(workspaceId, requiredFlag(flags, '--message', 'source message id'),
@@ -363,6 +366,7 @@ function commandUsesDispatchContext(args: string[]): boolean {
     'scope:show',
     'channels:list',
     'channel:show',
+    'message:show',
     'threads:list',
     'thread:read',
     'chat:reply',
@@ -390,6 +394,7 @@ function commandUsesDispatchContext(args: string[]): boolean {
     'files:list',
     'file:upload',
     'file:show',
+    'attachment:download',
     'attachment:blossom',
     'attachment:publish',
     'attachment:unpublish',

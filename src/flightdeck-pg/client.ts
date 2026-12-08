@@ -1,3 +1,4 @@
+import { downloadMessageAttachment } from "./attachment-download.ts";
 import { renameFlightDeckThread, downloadFlightDeckFile } from "./record-commands.ts";
 import { readCommentPages } from "./comment-pages.ts";
 import { withCliMentions, type ActorMention } from "./mentions.ts";
@@ -541,6 +542,17 @@ export class FlightDeckPgClient {
     const base = `/api/v4/flightdeck-pg/workspaces/${encodeURIComponent(workspaceId)}/files/${encodeURIComponent(fileId)}`;
     const path = action === 'status' ? `${base}/blossom` : `${base}/versions/${encodeURIComponent(versionId!)}/blossom`;
     return await this.signedJson(action === 'status' ? 'GET' : action === 'publish' ? 'PUT' : 'DELETE', path, undefined, action === 'publish' ? {} : undefined);
+  }
+
+  async showMessage(workspaceId: string, messageId: string) {
+    return this.signedJson("GET", `/api/v4/flightdeck-pg/workspaces/${encodeURIComponent(workspaceId)}/messages/${encodeURIComponent(messageId)}`);
+  }
+
+  async downloadAttachment(workspaceId: string, messageId: string, objectId: string, outPath: string) {
+    return downloadMessageAttachment({ workspaceId, messageId, objectId, outPath,
+      readMessage: () => this.showMessage(workspaceId, messageId),
+      readContent: () => this.downloadStorageObjectContent(workspaceId, objectId),
+    });
   }
 
   async attachmentBlossom(workspaceId: string, messageId: string, storageObjectId: string, action: 'status' | 'publish' | 'unpublish') {
