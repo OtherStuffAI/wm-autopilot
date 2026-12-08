@@ -71,6 +71,16 @@ export function typedInboxChannel(channel: unknown): TypedInboxChannel | null {
   return { channelId: value.id, ownerNpub: owner };
 }
 
+/** True when `authorNpub` is the owner of the typed Inbox channel `channelId`; ordinary channels and other authors are never matched. */
+export function isOwnerInboxMessage(
+  channel: unknown,
+  channelId: string,
+  authorNpub: string | null | undefined,
+): boolean {
+  const inbox = typedInboxChannel(channel);
+  return Boolean(inbox && inbox.channelId === channelId && authorNpub && inbox.ownerNpub === authorNpub);
+}
+
 function samePermissions(
   actual: unknown,
   expected: readonly string[],

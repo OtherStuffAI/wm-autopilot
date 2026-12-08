@@ -3069,7 +3069,12 @@ describe('WorkspaceSubscriptionManager', () => {
   });
 
   describe('typed Inbox intake hook', () => {
-    async function runInboxEvent(input: { channelMetadata: Record<string, unknown>; offerResult: { handled: boolean; outcome: string } }) {
+    async function runInboxEvent(input: {
+      channelMetadata: Record<string, unknown>;
+      offerResult: { handled: boolean; outcome: string };
+      handler?: 'absent';
+      unsignedInstruction?: boolean;
+    }) {
       const dbPath = makeTempDb();
       const liveController = new AbortController();
       const instanceIdentity = makeInstanceIdentity();
@@ -3100,20 +3105,22 @@ describe('WorkspaceSubscriptionManager', () => {
             return { handled: true, reason: 'direct_chat_queued' };
           },
         } as never,
-        fetchFlightDeckPgChannel: async () => ({ id: 'channel-1', workspace_id: 'workspace-1', kind: 'channel', metadata: input.channelMetadata }),
+        fetchFlightDeckPgChannel: async () => ({ id: 'channel-1', workspace_id: 'workspace-1', kind: 'channel', metadata: JSON.parse(JSON.stringify(input.channelMetadata).replace('OWNER_NPUB', signer.npub)) }),
         fetchFlightDeckPgChannelMessages: async () => ({
           messages: [{
             id: 'message-inbox-1', workspace_id: 'workspace-1', channel_id: 'channel-1', thread_id: 'message-inbox-1', thread_source_message_id: 'message-inbox-1', body,
             metadata: {
               mentions: [{ npub: 'npub1Builder', type: 'agent' }],
-              agent_instruction_signature: makeInstructionSignature({ body, signer, workspaceId: 'workspace-1', channelId: 'channel-1', threadId: 'message-inbox-1' }),
+              ...(input.unsignedInstruction
+                ? {}
+                : { agent_instruction_signature: makeInstructionSignature({ body, signer, workspaceId: 'workspace-1', channelId: 'channel-1', threadId: 'message-inbox-1' }) }),
             },
             sender_npub: signer.npub, created_by_actor_npub: signer.npub, created_by_actor_id: 'actor-user', row_version: 1,
           }],
           next_cursor: null,
         }),
       });
-      manager.setTypedInbox({
+      if (input.handler !== 'absent') manager.setTypedInbox({
         offer: async (call: { channelId: string; identity: { botNpub: string }; message: { id: string } }) => {
           offers.push({ channelId: call.channelId, agentNpub: call.identity.botNpub, messageId: call.message.id });
           if (input.offerResult.handled) liveController.abort();
@@ -3128,20 +3135,46 @@ describe('WorkspaceSubscriptionManager', () => {
       });
       saveDirectChatAgent(agentStore, { agentId: 'Builder', botNpub: 'npub1Builder', managedByNpub: 'npub1manager' });
       seedAcceptedAudience({ profilePolicyStore, agentStore, towerAudience }, imported.subscription, ['Builder']);
+      // Suppressed events never reach the ordinary chat stub that aborts the loop, so stop once the dispatch is recorded.
+      const stopWhenRecorded = setInterval(() => {
+        if ((store.getBySubscriptionId(imported.subscription.subscriptionId)?.recentDispatches ?? []).length > 0) liveController.abort();
+      }, 10);
       await (manager as unknown as {
         runFlightDeckPgLiveEventLoop: (subscriptionId: string, signal: AbortSignal, isStartupReload: boolean) => Promise<void>;
-      }).runFlightDeckPgLiveEventLoop(imported.subscription.subscriptionId, liveController.signal, false);
+      }).runFlightDeckPgLiveEventLoop(imported.subscription.subscriptionId, liveController.signal, false).finally(() => clearInterval(stopWhenRecorded));
       return { offers, directCalls, history: store.getBySubscriptionId(imported.subscription.subscriptionId)?.recentDispatches ?? [], ownerNpub: signer.npub };
     }
 
     test('routes an owner mention in an Inbox channel to typed intake instead of the ordinary chat reply', async () => {
       const probe = await runInboxEvent({
-        channelMetadata: { system_key: 'ambulando.inbox', personal_inbox: { schema_version: 1, owner_npub: 'npub1owner' } },
+        channelMetadata: { system_key: 'ambulando.inbox', personal_inbox: { schema_version: 1, owner_npub: 'OWNER_NPUB' } },
         offerResult: { handled: true, outcome: 'admitted' },
       });
       expect(probe.offers).toEqual([{ channelId: 'channel-1', agentNpub: 'npub1Builder', messageId: 'message-inbox-1' }]);
       expect(probe.directCalls).toEqual([]);
       expect(probe.history.some((entry) => entry.suppressionReason === 'typed_inbox_intake')).toBe(true);
+    });
+
+    const inboxMetadata = { system_key: 'ambulando.inbox', personal_inbox: { schema_version: 1, owner_npub: 'OWNER_NPUB' } };
+
+    test.each([
+      ['no typed handler is installed', { handler: 'absent' as const, offerResult: { handled: false, outcome: 'not_inbox_channel' } }, 'typed_inbox_unavailable'],
+      ['the Inbox manifest is not approved yet', { offerResult: { handled: true, outcome: 'not_installed' } }, 'typed_inbox_intake'],
+      ['the intake refuses the capture', { offerResult: { handled: true, outcome: 'refused' } }, 'typed_inbox_intake'],
+      ['the owner instruction carries no valid signature', { unsignedInstruction: true, offerResult: { handled: false, outcome: 'not_inbox_channel' } }, 'typed_inbox_unverified_instruction'],
+    ])('fails closed instead of answering in ordinary chat when %s', async (_name, extra, reason) => {
+      const probe = await runInboxEvent({ channelMetadata: inboxMetadata, ...extra });
+      expect(probe.directCalls).toEqual([]);
+      expect(probe.history.find((entry) => entry.suppressionReason === reason)).toBeDefined();
+    });
+
+    test('an Inbox channel mention by someone other than the owner is not claimed by the typed intake', async () => {
+      const probe = await runInboxEvent({
+        channelMetadata: { ...inboxMetadata, personal_inbox: { schema_version: 1, owner_npub: 'npub1someoneelse' } },
+        handler: 'absent',
+        offerResult: { handled: false, outcome: 'not_inbox_channel' },
+      });
+      expect(probe.directCalls).toEqual(['message-inbox-1']);
     });
 
     test('leaves an ordinary typed channel mention to the ordinary chat runtime', async () => {

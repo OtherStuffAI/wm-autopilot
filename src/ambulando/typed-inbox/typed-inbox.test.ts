@@ -6,6 +6,13 @@ import type { SessionDispatchService } from "../../session-dispatch/session-disp
 import type { SessionDispatchStore } from "../../session-dispatch/session-dispatch-store";
 import { typedInboxChannel, verifyTypedInboxGrants } from "./contract";
 import { TypedInboxService } from "./service";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PromptQueueStore } from "../../storage/prompt-queue-store";
+import { SessionDispatchService as RealSessionDispatchService } from "../../session-dispatch/session-dispatch-service";
+import { SessionDispatchStore as RealSessionDispatchStore } from "../../session-dispatch/session-dispatch-store";
+import { loadCanonicalProposalExample, loadProcessingInboxSkill } from "../personal-inbox";
 import { newStore, TypedWorld, type Actor } from "./test-world";
 
 interface DispatchRecord {
@@ -29,12 +36,14 @@ function harness(
     extraSubscriptions?: Array<Record<string, unknown>>;
     instructors?: string[];
     subscriptionExtras?: Record<string, unknown>;
+    sessions?: SessionDispatchService;
+    dispatches?: SessionDispatchStore;
   } = {},
 ) {
   const agent = opts.agent ?? world.agent;
   const store = opts.store ?? newStore();
   const records: DispatchRecord[] = [];
-  const sessions = {
+  const sessions = opts.sessions ?? {
     createForApp: async (
       input: { prompt: string; reportingContext: Record<string, unknown> },
       authorize: () => Promise<unknown>,
@@ -53,7 +62,7 @@ function harness(
       return record;
     },
   } as unknown as SessionDispatchService;
-  const dispatches = { list: () => records } as unknown as SessionDispatchStore;
+  const dispatches = opts.dispatches ?? ({ list: () => records } as unknown as SessionDispatchStore);
   const subscription = {
     subscriptionId: opts.subscriptionId ?? randomUUID(),
     backendConnectionId: world.connectionId,
@@ -176,6 +185,47 @@ describe("typed Inbox intake", () => {
     expect(world.rows("capture_proposals")).toHaveLength(1);
     expect(world.rows("proposal_options")).toHaveLength(3);
     expect(world.rows("capture_proposals")[0]!.created_by_actor_id).toBe(world.agent.actorId);
+  });
+
+  test("the supervised worker receives the bundled skill, canonical schema and structured completion mode, and the worker's final is never chat", async () => {
+    const world = new TypedWorld();
+    world.bind();
+    const root = mkdtempSync(join(tmpdir(), "typed-inbox-delivery-"));
+    const dispatchStore = new RealSessionDispatchStore(join(root, "dispatch.db"));
+    const queue = new PromptQueueStore(join(root, "queue.db"));
+    const created: Array<{ agent: string; metadata: Record<string, unknown> }> = [];
+    const manager = {
+      getSession: () => undefined,
+      getAdapter: () => null,
+      createSession: async (agent: string, _dir: string, _name: string, _origin: unknown, _file: unknown, owner: string, metadata: Record<string, unknown>) => {
+        created.push({ agent, metadata });
+        return { id: "worker-1", npub: owner, metadata: { ...metadata, ownerNpub: owner }, status: "running", agent, port: 3700 };
+      },
+    };
+    const dispatched: string[] = [];
+    const real = new RealSessionDispatchService(dispatchStore, manager as never, queue, (worker) => { dispatched.push(worker.id); });
+    const { offer } = harness(world, { sessions: real, dispatches: dispatchStore });
+    const { message, captureId } = world.capture();
+
+    expect(await offer(message)).toMatchObject({ handled: true, outcome: "admitted" });
+
+    const [prompt] = queue.getSessionQueue("worker-1");
+    expect(dispatched).toEqual(["worker-1"]);
+    expect(prompt!.type).toBe("session_dispatch");
+    expect(prompt!.content).toContain("Completion mode: structured_inbox_proposal.");
+    expect(prompt!.content).toContain("do NOT post raw JSON to chat");
+    expect(prompt!.content).toContain(loadProcessingInboxSkill("processing-inbox.v1"));
+    expect(prompt!.content).toContain(JSON.stringify(loadCanonicalProposalExample(), null, 2));
+    expect(prompt!.content).toContain("=== AUTHORITATIVE OUTPUT SCHEMA");
+    expect(prompt!.content).toContain(captureId);
+    expect(prompt!.content).toContain("Draft the partner comparison");
+    const [record] = dispatchStore.list();
+    expect(record!.prompt).toBe(prompt!.content);
+    expect(record!.reportingContext).toMatchObject({ completionMode: "structured_inbox_proposal", channelId: world.channelId });
+    expect(prompt!.payload).toEqual({ dispatchId: record!.dispatchId });
+    expect(created[0]!.metadata).toMatchObject({ role: "dispatched-worker", flightdeckChannelId: world.channelId, nextAction: "reflect" });
+    // Nothing the intake does posts a chat message: only the three producer tables are ever written.
+    expect(world.requests.some((r) => r.path.includes("message"))).toBe(false);
   });
 
   test("the agent never writes a human table and every request pins the reviewed profile", async () => {

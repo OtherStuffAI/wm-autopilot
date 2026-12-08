@@ -13,6 +13,7 @@ import { nip19, verifyEvent, type Event as NostrEvent } from 'nostr-tools';
 import { getNostrTagValue, isNostrEventLike, verifyFlightDeckPgInstructionSignature } from './instruction-signature';
 import type { TypedInboxService } from '../ambulando/typed-inbox/service';
 import type { TypedInboxIntakeResult } from '../ambulando/typed-inbox/intake';
+import { isOwnerInboxMessage } from '../ambulando/typed-inbox/contract';
 import { normaliseNpub } from '../identity/npub-utils';
 import { generateBotKey } from '../identity/bot-key-manager';
 import { createBrokeredAgentIdentity } from '../identity/brokered-agent-identity';
@@ -5005,8 +5006,18 @@ export class WorkspaceSubscriptionManager {
             mentionedProfiles: typedInboxAgents,
           })
           : null;
-        if (typedInboxResult?.handled) {
-          // The assigned agent has no write access to its owner's Inbox channel, so an ordinary reply is never attempted.
+        // A recognized owner Inbox never falls back to ordinary chat: the agent cannot write there and a plain reply
+        // would bypass the structured proposal. Missing handler, unverified instruction or no single agent all suppress.
+        const ownerInbox = isOwnerInboxMessage(hydrated.channel, channelId, directActorNpub);
+        const typedInboxSuppressed = typedInboxResult?.handled === true || ownerInbox;
+        if (typedInboxSuppressed) {
+          const typedInboxReason = typedInboxResult?.handled
+            ? 'typed_inbox_intake'
+            : !this.typedInbox
+              ? 'typed_inbox_unavailable'
+              : !directSignature.ok
+                ? 'typed_inbox_unverified_instruction'
+                : 'typed_inbox_unavailable';
           return this.appendDispatchHistory(record, {
             at: new Date().toISOString(),
             kind: 'chat',
@@ -5017,12 +5028,12 @@ export class WorkspaceSubscriptionManager {
             bindingId: message.thread_id ?? message.thread_source_message_id ?? message.id,
             bindingType: 'thread',
             status: 'suppressed',
-            suppressionReason: 'typed_inbox_intake',
+            suppressionReason: typedInboxReason,
             sourceLabel,
             details: {
               channel_id: channelId,
-              typed_inbox_outcome: typedInboxResult.outcome,
-              typed_inbox_code: typedInboxResult.code ?? null,
+              typed_inbox_outcome: typedInboxResult?.outcome ?? null,
+              typed_inbox_code: typedInboxResult?.code ?? null,
               source: 'flightdeck_pg',
             },
           });
