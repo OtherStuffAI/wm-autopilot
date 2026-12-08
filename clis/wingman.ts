@@ -9,13 +9,13 @@ function usage(): never {
   console.log(`Ambulando CLI (wingman compatible)
 
 Usage:
-  bun clis/wingman.ts flightdeck <command> [options]
-  bun clis/wingman.ts forgejo issues <list|read|create|comment> [options]
-  bun clis/wingman.ts dispatch [create|status|list|inbox|acknowledge|close|retry] [options]
-  bun clis/wingman.ts session queue list [--session <id>]
-  bun clis/wingman.ts session queue reconcile <item-id> --revision <revision> --claim-token <token> --resolution accepted|retry --reason <text>
-  bun clis/wingman.ts session queue consume <item-id> --revision <revision> --reason <incorporation>
-  bun clis/wingman.ts session queue acknowledge <item-id> --revision <revision> --reason <text>
+  ambulando flightdeck <command> [options]
+  ambulando forgejo issues <list|read|create|comment> [options]
+  ambulando dispatch [create|status|list|inbox|acknowledge|close|retry] [options]
+  ambulando session queue list [--session <id>]
+  ambulando session queue reconcile <item-id> --revision <revision> --claim-token <token> --resolution accepted|retry --reason <text>
+  ambulando session queue consume <item-id> --revision <revision> --reason <incorporation>
+  ambulando session queue acknowledge <item-id> --revision <revision> --reason <text>
 
 The retired board/sync command path has been removed from production CLI handling.
 Use the PG-native Flight Deck command group instead.`);

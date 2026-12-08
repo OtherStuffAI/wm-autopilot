@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-08
+## 2026-12-08 — Ambulando CLI and operating bootstrap
 
 - Add the Ambulando CLI entrypoint while preserving Wingman commands.
 - Require the shared Ambulando/NStack operating skill in managed Agent Direct and Personal Inbox bootstrap prompts.
