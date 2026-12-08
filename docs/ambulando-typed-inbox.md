@@ -36,14 +36,27 @@ No arbitrary URL is signed and no approval, manifest or install route is reachab
 ## Idempotency
 
 Proposal, option and preparation ids and the batch's `client_mutation_id` derive from workspace, app, capture, processing
-generation, assignment revision and agent actor, so a retry sends identical ids and bytes and cannot create a second card.
-`src/ambulando/inbox-channel-defaults.test.ts` runs the script embedded in the defaults and checks its ids and digest
-against the contract implementation in `personal-inbox.ts`.
+generation, assignment revision, agent actor and the preparation row version. The preparation `lease_expires_at` is the
+capture's immutable `captured_at`, not the wall clock, so every rebuild of the batch is byte-identical. NStack keeps one
+receipt per mutation id hashed over the whole request: identical bytes replay the committed batch, changed bytes answer
+409 `mutation_id_reused`, and a stale row version is a distinct CAS conflict that rolls the batch back
+(`tower/docs/contract/app-data-v5.md`, "Atomic batches"). `src/ambulando/inbox-channel-defaults.test.ts` runs the embedded
+script, checks its ids and digest against `personal-inbox.ts`, and replays lost-response retries against an emulation of
+those semantics. The emulation is not a live Tower run.
 
 ## Activation (operator)
 
 * Add an `appDataBindings` entry for the Inbox agent profile, workspace and data app to its signing policy and reissue the
   agent's sessions (`docs/app-data-broker-binding.md`).
 * Restart Autopilot so the `app_data` tool, the broker route and the removal of the typed intake take effect.
-* An existing channel whose `context_prompt` is empty is repaired by the Ambulando client (revision-checked, never over a
-  non-empty prompt).
+* An existing channel whose `context_prompt` is empty is repaired by the owner's Ambulando client, which re-reads the channel
+  and writes only while the prompt is still blank. This narrows but does not close the race with a concurrent owner edit:
+  Tower's channel `PATCH` has no precondition and the serialized channel `row_version` is a constant `1`, so there is no
+  atomic compare-and-set. Closing it needs an additive Tower change (see the task plan); until then do not describe the
+  repair as revision-safe. On channel `a075452d` only the owner actor holds `channel.manage`; the agent has no delegation.
+
+## Core-app (non-typed) Personal Inbox
+
+`src/ambulando/personal-inbox.ts` still carries a bundled prompt and structured-output publisher for the fresh app
+consumer (`AmbulandoRuntime`, wired through `AmbulandoSessionDispatch`). It serves core-installed workspaces, not typed
+ones, and is retained until the migration in the task plan is approved.

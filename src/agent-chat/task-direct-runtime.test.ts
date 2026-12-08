@@ -154,7 +154,7 @@ describe('TaskDirectRuntime', () => {
       const requests: Request[] = [];
       globalThis.fetch = (async (input: any, init: any) => {
         requests.push(new Request(input, init));
-        return Response.json({ comments: [], comment: { id: 'comment' } });
+        return Response.json({ comments: [], next_cursor: null, comment: { id: 'comment' } });
       }) as typeof fetch;
       try {
         expect((await call('task_comments'))!.status).toBe(200);

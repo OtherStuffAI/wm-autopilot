@@ -34,6 +34,7 @@ const ctx: InboxCaptureContext = {
   skillVersion: "processing-inbox.v1",
   contractVersion: 1,
 };
+const capturedAt = "2026-12-08T01:25:00.000Z";
 const namespace = { workspaceId: "11111111-1111-4111-8111-111111111111", appNpub: "npub1app" };
 
 function runScript(prepRowVersion: string) {
@@ -45,7 +46,7 @@ function runScript(prepRowVersion: string) {
     writeFileSync(join(dir, "proposal.json"), JSON.stringify(proposal));
     writeFileSync(join(dir, "ctx.json"), JSON.stringify({
       workspace_id: namespace.workspaceId, app_npub: namespace.appNpub, capture_item_id: ctx.captureItemId,
-      processing_generation: ctx.processingGeneration, source_message_id: ctx.sourceMessageId,
+      processing_generation: ctx.processingGeneration, source_message_id: ctx.sourceMessageId, captured_at: capturedAt,
       source_row_version: ctx.sourceRowVersion, assignment_revision: ctx.assignmentRevision,
       agent_actor_id: ctx.assignedCosActorId, agent_npub: ctx.assignedCosNpub, channel_id: ctx.channelId,
       prep_row_version: prepRowVersion,
@@ -86,15 +87,72 @@ describe("Inbox channel defaults", () => {
     expect(batch.ops.every((op) => op.kind === "insert" ? op.container_id === ctx.channelId : op.container_id === undefined)).toBe(true);
   });
 
-  test("a retry is byte-identical apart from the preparation timestamp and updates an existing preparation by revision", () => {
+  test("the preparation lease is the immutable capture time, so every invocation emits the same bytes", async () => {
     const first = runScript("0");
+    await Bun.sleep(15);
     const second = runScript("0");
-    expect(second.batch.client_mutation_id).toBe(first.batch.client_mutation_id);
-    expect(second.proposalId).toBe(first.proposalId);
-    const retry = runScript("3").batch.ops.at(-1)!;
-    expect(retry).toMatchObject({ kind: "update", expected_row_version: "3" });
-    expect(retry.container_id).toBeUndefined();
-    expect(createHash("sha256").update(JSON.stringify(first.batch.ops.slice(0, -1))).digest("hex"))
-      .toBe(createHash("sha256").update(JSON.stringify(second.batch.ops.slice(0, -1))).digest("hex"));
+    expect(JSON.stringify(second.batch)).toBe(JSON.stringify(first.batch));
+    expect(first.batch.ops.at(-1)!.data.lease_expires_at).toBe(capturedAt);
+    const update = runScript("3").batch;
+    expect(update.ops.at(-1)).toMatchObject({ kind: "update", expected_row_version: "3" });
+    expect(update.ops.at(-1)!.container_id).toBeUndefined();
+    // A different preparation version is a different request, so it must not reuse the first mutation id.
+    expect(update.client_mutation_id).not.toBe(first.batch.client_mutation_id);
+  });
+});
+
+/**
+ * Emulates the documented generic App Data v5 batch semantics (tower src/app-data/service.ts `batch`):
+ * receipts keyed by mutation id and hashed over the whole request, replay on an identical hash,
+ * 409 `mutation_id_reused` on a changed one, per-row CAS with whole-batch rollback.
+ */
+class AppDataServer {
+  rows = new Map<string, { version: number; data: unknown }>();
+  receipts = new Map<string, { hash: string; results: unknown[] }>();
+  post(body: { client_mutation_id: string; ops: Array<Record<string, any>> }) {
+    const hash = createHash("sha256").update(JSON.stringify(body)).digest("hex");
+    const receipt = this.receipts.get(body.client_mutation_id);
+    if (receipt) {
+      return receipt.hash === hash ? { status: 200, replayed: true } : { status: 409, error: "mutation_id_reused" };
+    }
+    const staged = new Map(this.rows);
+    for (const [index, op] of body.ops.entries()) {
+      const k = `${op.table}/${op.key}`;
+      const current = staged.get(k)?.version ?? 0;
+      if (current !== Number(op.expected_row_version)) return { status: 409, conflict: true, failed_index: index };
+      staged.set(k, { version: current + 1, data: op.data });
+    }
+    this.rows = staged;
+    this.receipts.set(body.client_mutation_id, { hash, results: body.ops });
+    return { status: 200, replayed: false };
+  }
+}
+
+describe("Inbox defaults retry against generic App Data semantics", () => {
+  test("a lost response is retried with identical bytes and replays without a duplicate card", async () => {
+    const server = new AppDataServer();
+    const first = runScript("0").batch;
+    expect(server.post(first)).toMatchObject({ status: 200, replayed: false });
+    await Bun.sleep(15); // the response was lost; the agent rebuilds the batch later
+    const retry = runScript("0").batch;
+    expect(server.post(retry)).toMatchObject({ status: 200, replayed: true });
+    expect([...server.rows.keys()].filter((k) => k.startsWith("capture_proposals/"))).toHaveLength(1);
+  });
+
+  test("changed bytes under a reused mutation id are refused distinctly from a CAS conflict", () => {
+    const server = new AppDataServer();
+    const batch = runScript("0").batch;
+    server.post(batch);
+    const tampered = structuredClone(batch);
+    tampered.ops.at(-1)!.data.lease_expires_at = new Date().toISOString();
+    expect(server.post(tampered)).toEqual({ status: 409, error: "mutation_id_reused" });
+  });
+
+  test("a stale preparation version is a CAS conflict that rolls back the whole batch", () => {
+    const server = new AppDataServer();
+    server.rows.set(`capture_preparations/${inboxPreparationId(namespace, ctx)}`, { version: 2, data: {} });
+    const result = server.post(runScript("0").batch);
+    expect(result).toMatchObject({ status: 409, conflict: true });
+    expect([...server.rows.keys()].some((k) => k.startsWith("capture_proposals/"))).toBe(false);
   });
 });

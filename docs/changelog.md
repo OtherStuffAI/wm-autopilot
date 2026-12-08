@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-08 — Inbox defaults retry safety
+
+- The Inbox channel defaults builder uses the capture's immutable `captured_at` for the preparation lease, so a retry after a lost response is byte-identical and replays instead of answering `mutation_id_reused`. The mutation id now also includes the preparation row version.
+- Tests replay lost-response, changed-bytes and stale-version cases against an emulation of the generic App Data batch contract.
+- Fix a stale `task-direct-runtime` fixture that omitted the now-required `next_cursor`.
+
 ## 2026-12-08 — Ambulando CLI and operating bootstrap
 
 - Add the Ambulando CLI entrypoint while preserving Wingman commands.
