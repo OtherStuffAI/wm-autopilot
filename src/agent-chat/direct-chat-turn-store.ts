@@ -1,5 +1,6 @@
 import { directChatPublicationPayloadHash, buildDirectChatPublicationPayload } from "./direct-chat-publication-payload";
 export { directChatPublicationPayloadHash, buildDirectChatPublicationPayload } from "./direct-chat-publication-payload";
+import { SESSION_WAIT_TIMEOUT_ERROR_CLASS } from './flightdeck-dispatch-lifecycle';
 import { freshSessionSnapshot, captureFreshHumanCutoff, retireDirectChatWork } from "./direct-chat-work-cutoff";
 import { carriedSourceState, doneCarriedSourceIds, type CarriedSourceState } from "./direct-chat-carried-sources";
 import { findInterruptedDirectChatSessionTurn, rebindAcceptedDirectChatSession } from "./direct-chat-session-ownership-store";
@@ -260,6 +261,25 @@ export class DirectChatTurnStore {
     this.db.query(`UPDATE agent_direct_chat_turns SET state='awaiting_reply',next_attempt_at=?3,lease_owner=NULL,lease_expires_at=NULL,
       last_error=?4,last_error_class=?5,updated_at=?2 WHERE turn_id=?1 AND lease_owner=?6`)
       .run(turnId, new Date().toISOString(), nextAttemptAt, error?.message ?? null, error?.errorClass ?? null, owner);
+  }
+
+  /** Turns failed by an expired wait whose session may since have produced a final; never superseded or replaced by a newer turn. */
+  listTimedOutFailed(sinceIso: string, limit = 20): DirectChatTurnRecord[] {
+    return (this.db.query(`SELECT t.* FROM agent_direct_chat_turns t
+      WHERE t.state='failed' AND t.last_error_class=?1 AND t.publication_payload_json IS NULL AND t.session_id IS NOT NULL
+        AND t.prompt_type='direct_chat' AND t.updated_at>=?2
+        AND NOT EXISTS (SELECT 1 FROM agent_direct_chat_turns n WHERE n.routing_key=t.routing_key AND n.turn_id!=t.turn_id
+          AND COALESCE(n.prompt_type,'')!='direct_chat_status' AND n.created_at>t.created_at)
+      ORDER BY t.created_at LIMIT ?3`).all(SESSION_WAIT_TIMEOUT_ERROR_CLASS, sinceIso, limit) as Record<string, unknown>[])
+      .map((row) => this.map(row));
+  }
+
+  /** Reopen a timeout-failed turn so its late final is published as the reply. */
+  reviveTimedOut(turnId: string, at = new Date().toISOString()): boolean {
+    return this.db.query(`UPDATE agent_direct_chat_turns SET state='awaiting_reply',next_attempt_at=?2,lease_owner=NULL,
+      lease_expires_at=NULL,last_error=NULL,last_error_class=NULL,updated_at=?2
+      WHERE turn_id=?1 AND state='failed' AND last_error_class=?3 AND publication_payload_json IS NULL`)
+      .run(turnId, at, SESSION_WAIT_TIMEOUT_ERROR_CLASS).changes > 0;
   }
 
   markInterrupted(turnId: string, error: string, errorClass: string, at = new Date().toISOString()): void {

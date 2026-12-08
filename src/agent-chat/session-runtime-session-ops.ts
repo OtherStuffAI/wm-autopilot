@@ -2,6 +2,7 @@ import { findNativeTurnFinal, isNativeSdkTransport } from "../agents/native-sdk-
 import { recordInboxTurn, retractRejectedInboxTurn, type InboxTurn } from './agent-inbox-origins';
 import type { AgentType } from '../config';
 import { isDirectChatFinalReady } from './direct-chat-final-readiness';
+import { ReplyWaitWatch, resolveReplyWaitPolicy, SESSION_READY_TIMEOUT_MS, transcriptFingerprint } from './direct-chat-wait-policy';
 import { resolveAuthoritativeSessionMessages } from '../agents/authoritative-session-messages';
 import { matchesCodexPrompt } from '../agents/codex-session-discovery';
 import type { ProcessManager, SessionOrigin, SessionSnapshot } from '../agents/process-manager';
@@ -12,8 +13,6 @@ import type { AgentDefinitionRecord, ChatInterceptStateRecord, WorkspaceSubscrip
 export { sendPromptAndAwaitFinalResponse, inspectAcceptedFinalResponse, PromptBoundaryNotObservedError } from './direct-chat-response';
 export type { AcceptedFinalInspection } from './direct-chat-response';
 
-const SESSION_READY_TIMEOUT_MS = 120_000;
-const ASSISTANT_REPLY_TIMEOUT_MS = 300_000;
 const ASSISTANT_REPLY_POLL_INTERVAL_MS = 250;
 const ASSISTANT_REPLY_STABLE_POLLS = 2;
 const ASSISTANT_REPLY_DECISION_FALLBACK_STABLE_POLLS = 5;
@@ -26,7 +25,11 @@ export interface AssistantReplyResult {
 }
 
 export interface AssistantReplyWaitOptions {
+  /** Idle window: how long the session may stay silent before the wait fails. */
   timeoutMs?: number;
+  idleTimeoutMs?: number;
+  /** Hard ceiling on the whole wait, however much activity there is. */
+  maxTurnMs?: number;
   pollIntervalMs?: number;
   stablePolls?: number;
   decisionFallbackStablePolls?: number;
@@ -134,16 +137,16 @@ export async function awaitAcceptedFinalResponse(
   sessionId: string,
   prompt: string,
   sourceMessageIds: string[],
-  waitOptions?: Pick<AssistantReplyWaitOptions, 'timeoutMs' | 'pollIntervalMs' | 'onPoll'> & { acceptedAt?: string },
+  waitOptions?: Pick<AssistantReplyWaitOptions, 'timeoutMs' | 'idleTimeoutMs' | 'maxTurnMs' | 'pollIntervalMs' | 'onPoll'> & { acceptedAt?: string },
 ): Promise<AssistantReplyResult> {
   const acceptedAtMs = Date.parse(waitOptions?.acceptedAt ?? '');
   const sentAtMs = Number.isFinite(acceptedAtMs) ? acceptedAtMs : Date.now();
   await manager.captureAgentapiCodexSessionIdFromPrompt?.(sessionId, prompt, { sentAtMs, attempts: 1, retryMs: 0 });
   const pollIntervalMs = Math.max(10, waitOptions?.pollIntervalMs ?? ASSISTANT_REPLY_POLL_INTERVAL_MS);
   const transcriptRefreshIntervalMs = waitOptions?.pollIntervalMs === undefined ? 400 : pollIntervalMs;
-  const deadline = Date.now() + Math.max(pollIntervalMs, waitOptions?.timeoutMs ?? ASSISTANT_REPLY_TIMEOUT_MS);
+  const watch = new ReplyWaitWatch(resolveReplyWaitPolicy(waitOptions));
   let nextNativeDiscoveryAt = Date.now() + NATIVE_SESSION_DISCOVERY_RETRY_MS;
-  while (Date.now() < deadline) {
+  while (!watch.expired()) {
     let session = manager.getSession(sessionId);
     if (!session) throw new Error(`Accepted Direct Chat session ${sessionId} is missing.`);
     const adapter = manager.getAdapter(sessionId);
@@ -180,6 +183,7 @@ export async function awaitAcceptedFinalResponse(
           minimumRefreshIntervalMs: transcriptRefreshIntervalMs,
         })
       : adapter?.deliversPromptsDirectly?.() ? liveMessages : [];
+    watch.observe(transcriptFingerprint(authoritativeMessages, runtimeStatus));
     await waitOptions?.onPoll?.();
     const boundaryIndex = authoritativeMessages.findLastIndex((message) => {
       if (message.role !== 'user') return false;
@@ -192,7 +196,8 @@ export async function awaitAcceptedFinalResponse(
     })) {
       return { content: finalMessage.content, createdAt: finalMessage.createdAt };
     }
-    if (!adapter && session.status !== 'running' && session.status !== 'starting') {
+    // A session that exited without a final will never produce one; fail now rather than idling out.
+    if (session.status !== 'running' && session.status !== 'starting') {
       throw new Error(`Accepted Direct Chat session ${sessionId} stopped without a recoverable final response.`);
     }
     await sleep(pollIntervalMs);
@@ -331,12 +336,12 @@ async function awaitAssistantReply(
     stablePollTarget,
     options?.decisionFallbackStablePolls ?? ASSISTANT_REPLY_DECISION_FALLBACK_STABLE_POLLS,
   );
-  const deadline = Date.now() + Math.max(pollIntervalMs, options?.timeoutMs ?? ASSISTANT_REPLY_TIMEOUT_MS);
+  const watch = new ReplyWaitWatch(resolveReplyWaitPolicy(options));
   let lastSeenContent = '';
   let stablePolls = 0;
   let settledFallbackReply: AssistantReplyResult | null = null;
 
-  while (Date.now() < deadline) {
+  while (!watch.expired()) {
     const session = manager.getSession(sessionId);
     const adapter = manager.getAdapter(sessionId);
     if (!adapter) {
@@ -354,6 +359,7 @@ async function awaitAssistantReply(
       continue;
     }
 
+    watch.observe(transcriptFingerprint(messages));
     const assistantMessages = messages
       .filter((message) => !initialMessageIds.has(messageIdentity(message)))
       .filter((message) => (message.role === 'assistant' || message.role === 'agent') && message.content.trim().length > 0);

@@ -617,3 +617,29 @@ test("assistant waiter recognizes new identity when a current-turn snapshot shri
   });
   expect(reply.content).toBe("new final");
 });
+
+describe('accepted final wait: crash and idle', () => {
+  function accepted(status: 'running' | 'stopped') {
+    const session = { id: 'acc', agent: 'claude', status, metadata: {} } as any;
+    const adapter = { deliversPromptsDirectly: () => true, fetchStatus: async () => 'running',
+      fetchMessages: async () => [{ role: 'user', content: 'p', createdAt: 'u', messageId: 'u' }] } as any;
+    return { session, manager: { getSession: () => session, getAdapter: () => adapter,
+      captureAgentapiCodexSessionIdFromPrompt: async () => false } as any };
+  }
+
+  test('fails promptly when the session has exited, even with an adapter', async () => {
+    const t = accepted('stopped');
+    const started = Date.now();
+    await expect(awaitAcceptedFinalResponse(t.manager, 'acc', 'p', [], { idleTimeoutMs: 5_000, maxTurnMs: 10_000, pollIntervalMs: 10 }))
+      .rejects.toThrow(/stopped without a recoverable final response/);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  test('a silent live session fails at the idle window, not before', async () => {
+    const t = accepted('running');
+    const started = Date.now();
+    await expect(awaitAcceptedFinalResponse(t.manager, 'acc', 'p', [], { idleTimeoutMs: 150, maxTurnMs: 5_000, pollIntervalMs: 10 }))
+      .rejects.toThrow(/Timed out waiting for accepted Direct Chat session/);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+  });
+});

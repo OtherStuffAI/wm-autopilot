@@ -6,13 +6,14 @@ import { waitForSessionPromptReadiness } from '../server/session-readiness';
 import type { AssistantReplyResult, AssistantReplyWaitOptions } from './session-runtime-session-ops';
 import { isDirectChatFinalReady } from './direct-chat-final-readiness';
 import { recordInboxTurn, retractRejectedInboxTurn } from './agent-inbox-origins';
+import {
+  DIRECT_CHAT_SUBMISSION_LEASE_MS, ReplyWaitWatch, resolveReplyWaitPolicy, SESSION_READY_TIMEOUT_MS, transcriptFingerprint,
+} from './direct-chat-wait-policy';
 
-const SESSION_READY_TIMEOUT_MS = 120_000;
-const ASSISTANT_REPLY_TIMEOUT_MS = 300_000;
 const ASSISTANT_REPLY_POLL_INTERVAL_MS = 250;
 const NATIVE_SESSION_DISCOVERY_RETRY_MS = 1_000;
 
-export const DIRECT_CHAT_SUBMISSION_LEASE_MS = SESSION_READY_TIMEOUT_MS + ASSISTANT_REPLY_TIMEOUT_MS + 10_000;
+export { DIRECT_CHAT_SUBMISSION_LEASE_MS };
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -56,7 +57,7 @@ export async function sendPromptAndAwaitFinalResponse(
   manager: ProcessManager,
   sessionId: string,
   prompt: string,
-  waitOptions?: Pick<AssistantReplyWaitOptions, 'timeoutMs' | 'pollIntervalMs' | 'onAccepted' | 'onPoll' | 'promptBoundaryTimeoutMs' | 'inboxTurn'>,
+  waitOptions?: Pick<AssistantReplyWaitOptions, 'timeoutMs' | 'idleTimeoutMs' | 'maxTurnMs' | 'pollIntervalMs' | 'onAccepted' | 'onPoll' | 'promptBoundaryTimeoutMs' | 'inboxTurn'>,
 ): Promise<AssistantReplyResult> {
   const adapter = manager.getAdapter(sessionId);
   if (!adapter) throw new Error(`No adapter available for session ${sessionId}.`);
@@ -101,12 +102,12 @@ export async function sendPromptAndAwaitFinalResponse(
 
   const pollIntervalMs = Math.max(10, waitOptions?.pollIntervalMs ?? ASSISTANT_REPLY_POLL_INTERVAL_MS);
   const transcriptRefreshIntervalMs = waitOptions?.pollIntervalMs === undefined ? 400 : pollIntervalMs;
-  const deadline = Date.now() + Math.max(pollIntervalMs, waitOptions?.timeoutMs ?? ASSISTANT_REPLY_TIMEOUT_MS);
+  const watch = new ReplyWaitWatch(resolveReplyWaitPolicy(waitOptions));
   const promptBoundaryDeadline = Date.now() + Math.max(pollIntervalMs, waitOptions?.promptBoundaryTimeoutMs ?? 15_000);
   let nextNativeDiscoveryAt = Date.now() + NATIVE_SESSION_DISCOVERY_RETRY_MS;
   let observedActiveRuntime = false;
   let accepted = false;
-  while (Date.now() < deadline) {
+  while (!watch.expired()) {
     let session = manager.getSession(sessionId);
     const currentAdapter = manager.getAdapter(sessionId);
     if (!currentAdapter) throw new Error(`Session ${sessionId} no longer has an adapter.`);
@@ -142,6 +143,7 @@ export async function sendPromptAndAwaitFinalResponse(
           })
         : []
       : messages;
+    watch.observe(transcriptFingerprint(authoritativeMessages, runtimeStatus));
     await waitOptions?.onPoll?.();
     const currentNativeSessionId = session?.metadata?.nativeAgentSession?.agent === 'codex'
       ? session.metadata.nativeAgentSession.sessionId

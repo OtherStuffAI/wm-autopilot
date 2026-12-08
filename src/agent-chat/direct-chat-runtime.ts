@@ -42,7 +42,7 @@ import {
   flightDeckDispatchOutcomeStore,
   type FlightDeckDispatchOutcomeStore,
 } from './flightdeck-dispatch-outcome-store';
-import { isSessionWaitTimeout } from './flightdeck-dispatch-lifecycle';
+import { isSessionWaitTimeout, SESSION_WAIT_TIMEOUT_ERROR_CLASS } from './flightdeck-dispatch-lifecycle';
 import { sourceLabelForFlightDeckChat } from './flightdeck-dispatch-metadata';
 import type { DuplicateCallbackPublicationFilter } from './duplicate-callback-publication-filter';
 import { BROKER_KEY_NOT_PROVISIONED } from '../signing/broker-key-vault';
@@ -726,7 +726,7 @@ export class AgentDirectChatRuntime {
               triggerMessageId: sourceMessageIds.at(-1) ?? null, receivedAt: delta[0]?.createdAt ?? now,
               acceptedAt: new Date().toISOString(), nextAttemptAt: new Date().toISOString(),
               leaseOwner: this.deps.deliveryReconciler?.runtimeLeaseOwner ?? null,
-              leaseExpiresAt: this.deps.deliveryReconciler ? new Date(Date.now() + 310_000).toISOString() : null });
+              leaseExpiresAt: this.deps.deliveryReconciler ? new Date(Date.now() + DIRECT_CHAT_SUBMISSION_LEASE_MS + 60000).toISOString() : null });
             intercept = this.deps.interceptStore.save({ ...intercept,
               lastHumanMessageIdDelivered: sourceMessageIds.at(-1) ?? null, pendingMessageCount: 0,
               nativeHistoryCheckpointMessageId: acceptedHistoryCheckpointMessageId,
@@ -844,7 +844,7 @@ export class AgentDirectChatRuntime {
         const errorCode = (error as { code?: unknown })?.code === BROKER_KEY_NOT_PROVISIONED
           || errorMessage.startsWith(`${BROKER_KEY_NOT_PROVISIONED}:`)
           ? BROKER_KEY_NOT_PROVISIONED
-          : 'dispatch_failed';
+          : isSessionWaitTimeout(error) ? SESSION_WAIT_TIMEOUT_ERROR_CLASS : 'dispatch_failed';
         if (activeTurnId) {
           const failedTurn = this.turnStore.get(activeTurnId);
           if (failedTurn?.publicationPayload && !this.deps.deliveryReconciler) {

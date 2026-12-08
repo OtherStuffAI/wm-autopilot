@@ -155,3 +155,61 @@ test("repeated SDK prompts use new stable receipt even when current-turn history
     expect(reply.content).toBe(`final ${expected}`);
   }
 });
+
+describe('Direct Chat idle timeout and ceiling', () => {
+  function turn(options: { activity: (n: number) => boolean; finalAfterMs?: number; crashAfterMs?: number }) {
+    const prompt = 'long question';
+    const session = { id: 'idle-session', agent: 'claude', status: 'running', metadata: {} } as SessionSnapshot;
+    let startedAt = Number.MAX_SAFE_INTEGER;
+    let polls = 0;
+    const adapter = {
+      getPromptReadiness: async () => ({ state: 'ready', reason: 'ready', retryAfterMs: 1, observedAt: Date.now() }),
+      deliversPromptsDirectly: () => true,
+      sendMessage: async () => { startedAt = Date.now(); },
+      fetchStatus: async () => options.finalAfterMs !== undefined && Date.now() - startedAt >= options.finalAfterMs ? 'stable' : 'running',
+      fetchMessages: async () => {
+        if (startedAt === Number.MAX_SAFE_INTEGER) return [];
+        polls += 1;
+        const elapsed = Date.now() - startedAt;
+        if (options.crashAfterMs !== undefined && elapsed >= options.crashAfterMs) session.status = 'stopped';
+        const cards = Array.from({ length: polls }, (_, i) => options.activity(i)
+          ? { role: 'assistant', content: `step ${i}`, createdAt: `c${i}`, messageId: `m${i}` } : null).filter(Boolean);
+        const final = options.finalAfterMs !== undefined && elapsed >= options.finalAfterMs
+          ? [{ role: 'assistant', content: 'The real answer.', createdAt: 'final', messageId: 'final' }] : [];
+        return [{ role: 'user', content: prompt, createdAt: 'u', messageId: 'u' }, ...cards, ...final];
+      },
+    } as unknown as AgentAdapter;
+    const manager = { getSession: () => session, getAdapter: () => adapter } as unknown as ProcessManager;
+    return { manager, session, prompt, waited: () => Date.now() - startedAt };
+  }
+
+  test('a turn that keeps emitting past the idle window still completes', async () => {
+    const t = turn({ activity: () => true, finalAfterMs: 400 });
+    const reply = await sendPromptAndAwaitFinalResponse(t.manager, t.session.id, t.prompt,
+      { idleTimeoutMs: 100, maxTurnMs: 2_000, pollIntervalMs: 10 });
+    expect(reply.content).toBe('The real answer.');
+  });
+
+  test('a silent stalled turn fails at the idle window', async () => {
+    const t = turn({ activity: () => false });
+    await expect(sendPromptAndAwaitFinalResponse(t.manager, t.session.id, t.prompt,
+      { idleTimeoutMs: 120, maxTurnMs: 5_000, pollIntervalMs: 10 })).rejects.toThrow(/Timed out waiting for session/);
+    expect(t.waited()).toBeGreaterThanOrEqual(120);
+    expect(t.waited()).toBeLessThan(1_500);
+  });
+
+  test('the ceiling ends a turn that never goes quiet', async () => {
+    const t = turn({ activity: () => true });
+    await expect(sendPromptAndAwaitFinalResponse(t.manager, t.session.id, t.prompt,
+      { idleTimeoutMs: 100, maxTurnMs: 250, pollIntervalMs: 10 })).rejects.toThrow(/Timed out waiting for session/);
+    expect(t.waited()).toBeGreaterThanOrEqual(250);
+    expect(t.waited()).toBeLessThan(900);
+  });
+
+  test('a crashed session fails fast instead of idling out', async () => {
+    const t = turn({ activity: () => false, crashAfterMs: 60 });
+    await expect(sendPromptAndAwaitFinalResponse(t.manager, t.session.id, t.prompt,
+      { idleTimeoutMs: 5_000, maxTurnMs: 10_000, pollIntervalMs: 10 })).rejects.toThrow(/stopped before producing a final response/);
+    expect(t.waited()).toBeLessThan(1_000);
+  });
+});

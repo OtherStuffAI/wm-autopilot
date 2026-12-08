@@ -10,6 +10,7 @@ import {
   type DirectChatTurnStore,
 } from './direct-chat-turn-store';
 import { inspectAcceptedFinalResponse } from './session-runtime-session-ops';
+import { resolveReplyWaitPolicy } from './direct-chat-wait-policy';
 import { createFlightDeckPgChannelMessage } from './tower-client';
 import { buildDirectChatRoutingKey } from './direct-chat-contract';
 import { BROKER_KEY_IDENTITY_MISMATCH, BROKER_KEY_NOT_PROVISIONED } from '../signing/broker-key-vault';
@@ -51,6 +52,8 @@ interface AgentDirectDeliveryReconcilerDependencies {
   dispatchOutcomeStore?: FlightDeckDispatchOutcomeStore;
 }
 
+const LATE_REPLY_SCAN_INTERVAL_MS = 10_000;
+
 function envMs(name: string, fallback: number): number {
   const value = Number(Bun.env[name]);
   return Number.isFinite(value) && value > 0 ? value : fallback;
@@ -71,6 +74,7 @@ export class AgentDirectDeliveryReconciler {
   private readonly log: Pick<Console, 'error' | 'warn'>;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sweep: Promise<void> | null = null;
+  private lastLateScanAt = 0;
 
   constructor(private readonly deps: AgentDirectDeliveryReconcilerDependencies) {
     this.store = deps.store ?? getDirectChatTurnStore();
@@ -114,8 +118,25 @@ export class AgentDirectDeliveryReconciler {
     if (this.sweep) return await this.sweep;
     this.sweep = (async () => {
       for (const record of this.store.listRecoverable()) await this.processTurnNow(record.turnId);
+      await this.reviveLateReplies();
     })().finally(() => { this.sweep = null; });
     await this.sweep;
+  }
+
+  /** A wait that timed out is not proof the turn died: publish its final if one has since arrived. */
+  private async reviveLateReplies(): Promise<void> {
+    const at = this.now();
+    if (at - this.lastLateScanAt < LATE_REPLY_SCAN_INTERVAL_MS) return;
+    this.lastLateScanAt = at;
+    const since = new Date(at - resolveReplyWaitPolicy().maxTurnMs).toISOString();
+    for (const record of this.store.listTimedOutFailed(since)) {
+      const inspection = await inspectAcceptedFinalResponse(this.deps.manager, record.sessionId!, record.prompt ?? '',
+        record.sourceMessageIds, record.acceptedAt).catch(() => null);
+      if (!inspection?.reply) continue;
+      if (!this.store.reviveTimedOut(record.turnId, this.isoNow())) continue;
+      this.log.warn('[agent-direct-delivery] publishing late final for timed-out turn', { turnId: record.turnId });
+      await this.processTurnNow(record.turnId);
+    }
   }
 
   async processTurnNow(turnId: string): Promise<DirectChatTurnRecord | null> {

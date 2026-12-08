@@ -484,3 +484,58 @@ test('a leased old publication cannot send after supersession while activity is 
   expect(f.calls).toHaveLength(0);
   expect(f.store.get('turn-1')).toMatchObject({ state: 'suppressed', lastErrorClass: 'fresh_human_supersession' });
 });
+
+describe('late final reply after a timed-out turn', () => {
+  const timedOut = { state: 'failed', lastErrorClass: 'session_wait_timeout',
+    lastError: 'Timed out waiting for session session-1 to produce a final response.' };
+
+  test('publishes the late final as the reply', async () => {
+    const f = fixture();
+    f.seed(timedOut);
+    f.session.messages.push({ role: 'assistant', content: 'The real, late answer.', createdAt: '2026-07-29T00:00:00.000Z' });
+
+    await f.make('late').runOnce();
+
+    expect(f.calls).toHaveLength(1);
+    expect(f.calls[0].body).toBe('The real, late answer.');
+    expect(f.store.get('turn-1')).toMatchObject({ state: 'published', publishedMessageId: 'tower-message-1' });
+  });
+
+  test('stays failed and publishes nothing while no final exists', async () => {
+    const f = fixture();
+    f.seed(timedOut);
+
+    await f.make('late-none').runOnce();
+
+    expect(f.calls).toHaveLength(0);
+    expect(f.store.get('turn-1')).toMatchObject({ state: 'failed', lastErrorClass: 'session_wait_timeout' });
+  });
+
+  test('a turn superseded by a fresh human trigger is never published', async () => {
+    const f = fixture();
+    f.seed(timedOut);
+    f.session.messages.push({ role: 'assistant', content: 'Stale answer.', createdAt: '2026-07-29T00:00:00.000Z' });
+    f.store.save({ ...f.store.get('turn-1')!, state: 'accepted', lastError: null, lastErrorClass: null });
+    f.store.retireForFreshHumanTrigger('session-1', 'fresh-human', f.routingKey);
+    f.store.markFailed('turn-1', 'session_wait_timeout', 'x');
+
+    await f.make('late-superseded').runOnce();
+
+    expect(f.calls).toHaveLength(0);
+    expect(f.store.get('turn-1')?.lastErrorClass).toBe('fresh_human_supersession');
+  });
+
+  test('a newer turn in the same thread replaces the timed-out one', async () => {
+    const f = fixture();
+    f.seed(timedOut);
+    f.session.messages.push({ role: 'assistant', content: 'Old answer.', createdAt: '2026-07-29T00:00:00.000Z' });
+    f.advance(1_000);
+    f.store.save({ ...f.store.get('turn-1')!, turnId: 'turn-2', clientRequestId: 'agentdirect:route:turn-2',
+      state: 'awaiting_reply', lastError: null, lastErrorClass: null, createdAt: new Date(Date.parse('2026-07-29T00:00:01.000Z')).toISOString() });
+
+    await f.make('late-newer').runOnce();
+
+    expect(f.store.get('turn-1')).toMatchObject({ state: 'failed' });
+    expect(f.calls.map((call) => call.clientRequestId)).not.toContain('agentdirect:route:turn-1');
+  });
+});
