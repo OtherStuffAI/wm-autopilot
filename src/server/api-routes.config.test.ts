@@ -1005,3 +1005,49 @@ test('project-tool rejects a spoofed body sessionId using the real capability br
  expect((await invoke('session-a')).status).toBe(200);expect(calls).toBe(1);
  expect((await invoke('session-b')).status).toBe(403);expect(calls).toBe(1);
 });
+
+test("serves the app_data bindings tool through the loopback capability route", async () => {
+  const { CapabilityBroker } = await import("../signing/capability-broker");
+  const { handleAppData } = await import("../mcp/tools/app-data");
+  const ownerNpub = "npub1owner";
+  const bot = {
+    id: "test-bot", displayName: "Test", encryptedToUser: "fixture", encryptedEscrow: "fixture",
+    escrowUuid: "fixture", isActive: 1 as const, createdAt: "test", updatedAt: "test",
+    userNpub: ownerNpub, botNpub: "npub1bot", botPubkeyHex: "ab".repeat(32),
+  };
+  const binding = { workspaceId: crypto.randomUUID(), appNpub: nip19.npubEncode("12".repeat(32)), origin: "https://tower.example" };
+  const sessionId = "test/session";
+  const session = {
+    id: sessionId, npub: ownerNpub, status: "running" as const,
+    agent: "codex" as const, name: "Bindings test", port: 4000, startedAt: new Date(0).toISOString(),
+    workingDirectory: "/test", command: [], logs: [],
+    metadata: { agentProfileId: "test-profile", agentChatBotNpub: bot.botNpub, flightdeckWorkspaceId: binding.workspaceId },
+  };
+  const broker = new CapabilityBroker({
+    botKeyStore: { getActiveKeyForUser: () => bot, getActiveKeyForBotNpub: () => bot },
+    keyVault: { withKey: async () => { throw new Error("Discovery must not use a signing key"); } },
+    getSession: (id) => id === sessionId ? session : null,
+    authorizeAppDataBinding: (candidate, profileId) => candidate.appNpub === binding.appNpub && profileId === "test-profile",
+  });
+  const capability = broker.issueSessionCapability({
+    sessionId, ownerNpub, botNpub: bot.botNpub, profileId: "test-profile",
+    policy: { operations: ["nip98.sign"], appDataBindings: [binding] },
+  });
+  const handler = createHandler({
+    requestIp: "127.0.0.1",
+    capabilityBrokerApiHandler: (request, url, method) => broker.handle(request, url, method),
+  });
+
+  const wingmanUrl = "http://127.0.0.1:3000";
+  const result = await handleAppData({ action: "bindings" }, {
+    wingmanUrl, sessionId, capabilityToken: capability.token,
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      expect(request.method).toBe("GET");
+      expect(request.url).toBe(wingmanUrl + "/api/mcp/capabilities/app-data-bindings?sessionId=test%2Fsession");
+      return handler(request, new URL(request.url), request.method, anonymousAuth);
+    }) as typeof fetch,
+  });
+  expect(result.content[0]?.text).toContain(binding.appNpub);
+  expect(result.isError).toBeUndefined();
+});

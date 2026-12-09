@@ -61,7 +61,17 @@ snapshot/reissue semantics. Previously issued NIP-98 events remain subject to th
 backend's normal expiry, replay protection and current authorization checks.
 
 Source changes require operator activation of Autopilot before these routes and
-checks are live. Do not restart the shared runtime from an agent session. Validation
+checks are live. Do not restart the shared runtime from an agent session. When the tool reports `App Data request failed: Not found`, compare the
+controller commit from `bun clis/status.ts restart-status --bot-crypto` with
+the source revision that implements the route. A 200 from the loopback broker's
+`/api/mcp/capabilities/status` alongside a 404 from its
+`GET /api/mcp/capabilities/app-data-bindings?sessionId=<calling-session-id>`
+can indicate that a fresh tool is talking to an older controller. The route in
+current source returns an authorization error or a bindings array, which may
+be empty. Verify the binding from the intended session after activation before
+retrying any write.
+
+Validation
 uses synthetic identities and isolated temporary policy stores; it does not install
 live approvals or change NStack data.
 
