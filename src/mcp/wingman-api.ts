@@ -65,6 +65,7 @@ import {
 import { resolveSessionOwnerNpub } from "../sessions/session-ownership";
 import type { DocumentDirectStore } from "../agent-chat/document-direct-runtime";
 import type { WorkspaceE1BrokerCustody } from "../signing/workspace-e1-broker-ops";
+import type { TransportTargetAuthorizationInput } from "../signing/capability-broker";
 import type { WorkspaceE1FlightDeckToolHandler } from "../flightdeck-pg/workspace-e1-tools";
 import {
   evaluateEncryptedFlightDeckAction,
@@ -117,6 +118,7 @@ export interface WingmanMcpApiDependencies {
   ) => SessionSnapshot | null | undefined;
   pipelineStore?: PipelineStore;
   getBotIdentityForSubscription?: (subscriptionId: string) => RuntimeBotIdentity | null;
+  authorizeFlightDeckTransport?: (request: Request, input: TransportTargetAuthorizationInput) => Response | null;
   documentDirectStore?: DocumentDirectStore;
   getFlightDeckRuntimeContext?: (subscriptionId: string) => {
     backendConnectionId?: string | null;
@@ -1555,8 +1557,24 @@ async function handleFlightDeckAction(
   }
   if (action === "transport_prepare" || action === "transport_request" || action === "record_sync_request") {
     if (!resolved.subscriptionId) return jsonError("Bound Tower subscription is required", 400);
-    return handleFlightDeckTransport({ action, body, subscriptionId: resolved.subscriptionId,
-      workspaceId: resolved.workspaceId!, botPubkeyHex: resolved.botIdentity!.botPubkeyHex, appNpub: resolved.appNpub!, signal: request.signal });
+    return handleFlightDeckTransport({
+      action,
+      body,
+      subscriptionId: resolved.subscriptionId,
+      backendConnectionId: resolved.backendConnectionId,
+      workspaceId: resolved.workspaceId!,
+      botPubkeyHex: resolved.botIdentity!.botPubkeyHex,
+      appNpub: resolved.appNpub!,
+      signal: request.signal,
+      isWorkspaceE1Expected: deps.isWorkspaceE1Expected,
+      authorizeTarget: deps.authorizeFlightDeckTransport
+        ? (targetInput) => deps.authorizeFlightDeckTransport!(request, {
+          sessionId,
+          botPubkeyHex: resolved.botIdentity!.botPubkeyHex,
+          ...targetInput,
+        })
+        : undefined,
+    });
   }
   const pg = {
     backendConnectionId: resolved.backendConnectionId,

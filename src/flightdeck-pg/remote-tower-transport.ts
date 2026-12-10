@@ -1,7 +1,7 @@
 import { callCapabilityBroker, type CapabilityClientContext } from "../mcp/capability-client";
 
 export interface RemoteTowerTransport {
-  prepare: (url: string) => Promise<string>;
+  prepare: (url: string, method?: string, headers?: RequestInit["headers"]) => Promise<string>;
   fetch: (url: string | URL, init?: RequestInit) => Promise<Response>;
 }
 
@@ -14,8 +14,12 @@ export function remoteTowerTransport(context: () => CapabilityClientContext): Re
     })(),
   );
   return {
-    prepare: async (url) => {
-      const response = await call("transport_prepare", { url });
+    prepare: async (url, method, headers) => {
+      const response = await call("transport_prepare", {
+        url,
+        ...(method ? { method } : {}),
+        ...(headers ? { headers: [...new Headers(headers)] } : {}),
+      });
       if (typeof response.url !== "string") throw new Error("Host omitted the approved Tower request target");
       return response.url;
     },

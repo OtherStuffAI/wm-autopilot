@@ -208,6 +208,16 @@ export interface Nip98SessionBindingEvent {
   tags: string[][];
 }
 
+export interface TransportTargetAuthorizationInput {
+  sessionId: string;
+  botPubkeyHex: string;
+  targetUrl: string;
+  method: string;
+  bodyHash?: string;
+  stage: "prepare" | "request";
+  nip98Event?: Nip98SessionBindingEvent;
+}
+
 interface CapabilityRecord {
   id: string;
   tokenHash: string;
@@ -861,55 +871,131 @@ export class CapabilityBroker {
     return Response.json({ event, signedBy: authorized.capability.botNpub, wappInstallationId: input.installationId, url: input.url });
   }
 
-  private async handleNip98(request: Request): Promise<Response> {
-    const body = await parseBody(request);
-    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-    const authorized = await this.authorize(request, "nip98.sign", sessionId);
-    if (authorized instanceof Response) return authorized;
-    const targetUrl = typeof body.url === "string" ? body.url.trim() : "";
-    const method = typeof body.method === "string" ? normalizeMethod(body.method) : "";
-    const bodyHash = typeof body.bodyHash === "string" ? normalizeHex(body.bodyHash) : undefined;
-    const extraTags = parseNip98ExtraTags(body.tags);
+  /**
+   * Read-only, non-nonce-consuming server-side NIP-98 policy check for host
+   * transport preparation and execution. Reuses the exact effective policy
+   * evaluator used by `/api/mcp/capabilities/nip98`.
+   */
+  authorizeTransportTarget(request: Request, input: TransportTargetAuthorizationInput): Response | null {
+    const token = readBearerToken(request);
+    if (!token) return jsonError("Missing capability bearer token", 401);
+    const capability = this.capabilitiesByHash.get(tokenHash(token));
+    if (!capability) return jsonError("Invalid capability", 403);
+    const now = this.now();
+    if (capability.revokedAtMs !== null) {
+      if (this.reissueHandoffsByHash.has(capability.tokenHash)) {
+        this.audit(capability, "nip98.sign", "denied", "Capability has an explicit administrator-issued replacement");
+        return Response.json({ error: "Capability was reissued by an administrator", code: "capability_reissued" }, { status: 409 });
+      }
+      return this.denied(capability, "nip98.sign", "Capability has been revoked");
+    }
+    if (capability.expiresAtMs <= now) return this.denied(capability, "nip98.sign", "Capability has expired");
+    if (capability.sessionId !== input.sessionId) return this.denied(capability, "nip98.sign", "Capability is bound to a different session");
+    if (capability.botPubkeyHex !== input.botPubkeyHex) {
+      return this.denied(capability, "nip98.sign", "Capability identity does not match session actor");
+    }
+    const session = this.deps.getSession(input.sessionId);
+    if (!session || session.status === "stopped" || session.status === "error") {
+      return this.denied(capability, "nip98.sign", "Session is not active");
+    }
+    if (session.npub !== capability.ownerNpub) return this.denied(capability, "nip98.sign", "Session identity changed");
+    const botRecord = this.deps.botKeyStore.getActiveKeyForBotNpub?.(capability.botNpub) ?? null;
+    const instanceIdentity = capability.keySource === "instance"
+      ? this.deps.getInstanceIdentity?.() ?? null
+      : null;
+    const agentIdentityChanged = capability.keySource !== "instance" && (
+      !botRecord
+      || botRecord.userNpub !== (capability.identityManagerNpub ?? capability.ownerNpub)
+      || botRecord.botNpub !== capability.botNpub
+      || botRecord.botPubkeyHex !== capability.botPubkeyHex
+    );
+    const instanceIdentityChanged = capability.keySource === "instance" && (
+      !instanceIdentity
+      || instanceIdentity.npub !== capability.botNpub
+      || instanceIdentity.pubkeyHex !== capability.botPubkeyHex
+    );
+    if (agentIdentityChanged || instanceIdentityChanged) {
+      return this.denied(capability, "nip98.sign", "Agent identity changed");
+    }
+    if (!capability.policy.operations.includes("nip98.sign")) {
+      return this.denied(capability, "nip98.sign", "Capability does not allow this operation");
+    }
+    if (input.stage === "request" && input.nip98Event) {
+      const bindingTags = input.nip98Event.tags.filter((candidate) => candidate[0] === SESSION_BINDING_TAG);
+      if (bindingTags.length > 1) {
+        return this.denied(capability, "nip98.sign", "NIP-98 session capability binding must occur at most once");
+      }
+      if (bindingTags.length === 1) {
+        const [, boundCapabilityId, boundSessionId] = bindingTags[0]!;
+        if (boundCapabilityId !== capability.id || boundSessionId !== capability.sessionId
+          || this.verifyNip98SessionBinding(input.nip98Event) !== capability.sessionId) {
+          return this.denied(capability, "nip98.sign", "NIP-98 authorization is not bound to the active session capability");
+        }
+      }
+    }
+    const evaluated = this.evaluateNip98Policy(capability, {
+      targetUrl: input.targetUrl,
+      method: input.method,
+      bodyHash: input.bodyHash,
+      requireBodyHashCheck: input.stage === "request",
+    });
+    if (evaluated instanceof Response) return evaluated;
+    return null;
+  }
+
+  private evaluateNip98Policy(
+    capability: CapabilityRecord,
+    input: {
+      targetUrl: string;
+      method: string;
+      bodyHash?: string;
+      requireBodyHashCheck: boolean;
+      extraTagsInvalid?: boolean;
+    },
+  ): { parsed: URL; method: string; bodyHash?: string; allowAnyTarget: boolean; exactPath?: Nip98ExactPathConstraint } | Response {
+    const targetUrl = input.targetUrl.trim();
+    const method = normalizeMethod(input.method);
+    const bodyHash = input.bodyHash ? normalizeHex(input.bodyHash) : undefined;
     if (invalidAppDataSigningUrl(targetUrl)) {
-      return this.deniedNip98(authorized.capability, "App Data URL has an ambiguous path", { url: targetUrl, method }, 400);
+      return this.deniedNip98(capability, "App Data URL has an ambiguous path", { url: targetUrl, method }, 400);
     }
     let parsed: URL;
     try {
       parsed = new URL(targetUrl);
     } catch {
-      return this.deniedNip98(authorized.capability, "url must be an absolute URL", { url: targetUrl, method }, 400);
+      return this.deniedNip98(capability, "url must be an absolute URL", { url: targetUrl, method }, 400);
     }
     if (bodyHash && !isHex64(bodyHash)) {
-      return this.deniedNip98(authorized.capability, "bodyHash must be a SHA-256 hex digest", { parsed, method }, 400);
+      return this.deniedNip98(capability, "bodyHash must be a SHA-256 hex digest", { parsed, method }, 400);
     }
-    if (!extraTags) {
-      return this.deniedNip98(authorized.capability, "tags must be an array of two-string tuples", { parsed, method }, 400);
+    if (input.extraTagsInvalid) {
+      return this.deniedNip98(capability, "tags must be an array of two-string tuples", { parsed, method }, 400);
     }
-    if (!permitsSessionQueueSigning(parsed.pathname, method, authorized.capability.sessionId, bodyHash)) {
-      return this.deniedNip98(authorized.capability,
+    if (!permitsSessionQueueSigning(parsed.pathname, method, capability.sessionId, input.requireBodyHashCheck ? bodyHash : (bodyHash ?? "prepare"))) {
+      return this.deniedNip98(capability,
         "Queue capability permits only exact-session list and acknowledgement", { parsed, method });
     }
-    const serviceRefusal=appConsumerNip98Refusal(this.deps.getSession(authorized.capability.sessionId)?.metadata as Record<string,unknown>|undefined,parsed,method);
-    if(serviceRefusal)return this.deniedNip98(authorized.capability,serviceRefusal,{parsed,method});
-    const appDataBindings = authorized.capability.policy.appDataBindings ?? [];
+    const serviceRefusal = appConsumerNip98Refusal(this.deps.getSession(capability.sessionId)?.metadata as Record<string, unknown> | undefined, parsed, method);
+    if (serviceRefusal) return this.deniedNip98(capability, serviceRefusal, { parsed, method });
+    const appDataBindings = capability.policy.appDataBindings ?? [];
     for (const binding of appDataBindings) {
       if (binding.origin !== parsed.origin || !(appDataSigningTarget(binding).pathPrefixes.some(prefix => pathMatchesPrefix(parsed.pathname, prefix))
         || appDataAuthoritySigningTarget(binding).exactPaths?.some(target => target.path === parsed.pathname))) continue;
-      const live = this.deps.getSession(authorized.capability.sessionId);
+      const live = this.deps.getSession(capability.sessionId);
       if (live?.metadata?.flightdeckWorkspaceId !== binding.workspaceId
-        || !this.deps.authorizeAppDataBinding?.(binding, authorized.capability.profileId ?? null)) {
-        return this.deniedNip98(authorized.capability, "App Data binding is no longer authorized", { parsed, method });
+        || !this.deps.authorizeAppDataBinding?.(binding, capability.profileId ?? null)) {
+        return this.deniedNip98(capability, "App Data binding is no longer authorized", { parsed, method });
       }
     }
-    const storedConstraint = authorized.capability.policy.nip98;
+    const storedConstraint = capability.policy.nip98;
     const liveTargets = this.deps.liveNip98Targets?.({
-      botNpub: authorized.capability.botNpub, policy: authorized.capability.policy, url: parsed,
+      botNpub: capability.botNpub, policy: capability.policy, url: parsed,
     }) ?? [];
     const constraint = storedConstraint && liveTargets.length ? {
       ...storedConstraint,
       targets: [...(storedConstraint.targets ?? []), ...liveTargets],
     } : storedConstraint;
-    if (!constraint) return this.deniedNip98(authorized.capability, "NIP-98 policy is missing", { parsed, method });
+    if (!constraint) return this.deniedNip98(capability, "NIP-98 policy is missing", { parsed, method });
     const allowAnyTarget = constraint.allowAnyTarget === true;
     const originTargets = constraint.targets?.filter((candidate) => candidate.origin === parsed.origin) ?? [];
     const exactMatches = originTargets.flatMap((candidate) => (candidate.exactPaths ?? [])
@@ -923,15 +1009,15 @@ export class CapabilityBroker {
     const allowedOrigins = constraint.targets?.map((candidate) => candidate.origin) ?? constraint.origins;
     const allowedMethods = exactPath?.methods ?? target?.methods ?? constraint.methods;
     const requireBodyHashMethods = target?.requireBodyHashMethods ?? constraint.requireBodyHashMethods;
-    if (!method) return this.deniedNip98(authorized.capability, "NIP-98 method is required", { parsed, method }, 400);
+    if (!method) return this.deniedNip98(capability, "NIP-98 method is required", { parsed, method }, 400);
     if (!allowAnyTarget && !allowedOrigins.includes(parsed.origin)) {
-      return this.deniedNip98(authorized.capability, "NIP-98 origin is not allowed", { parsed, method, allowedOrigins });
+      return this.deniedNip98(capability, "NIP-98 origin is not allowed", { parsed, method, allowedOrigins });
     }
     if (!allowAnyTarget && !allowedMethods.map(normalizeMethod).includes(method)) {
-      return this.deniedNip98(authorized.capability, "NIP-98 method is not allowed", { parsed, method, allowedOrigins, allowedMethods });
+      return this.deniedNip98(capability, "NIP-98 method is not allowed", { parsed, method, allowedOrigins, allowedMethods });
     }
     if (!allowAnyTarget && !exactPath && prefixTargets.length === 0 && !(legacyOriginAllowed && constraint.pathPrefixes.some((prefix) => pathMatchesPrefix(parsed.pathname, prefix)))) {
-      return this.deniedNip98(authorized.capability, "NIP-98 path is not allowed", {
+      return this.deniedNip98(capability, "NIP-98 path is not allowed", {
         parsed,
         method,
         allowedOrigins,
@@ -939,15 +1025,41 @@ export class CapabilityBroker {
         allowedPathPrefixes: originTargets.flatMap((candidate) => candidate.pathPrefixes),
       });
     }
-    if (!allowAnyTarget && constraint.bodyHashes?.length && (!bodyHash || !constraint.bodyHashes.map(normalizeHex).includes(bodyHash))) {
-      return this.deniedNip98(authorized.capability, "NIP-98 body hash is not allowed", { parsed, method }, 403);
+    if (input.requireBodyHashCheck) {
+      if (!allowAnyTarget && constraint.bodyHashes?.length && (!bodyHash || !constraint.bodyHashes.map(normalizeHex).includes(bodyHash))) {
+        return this.deniedNip98(capability, "NIP-98 body hash is not allowed", { parsed, method }, 403);
+      }
+      const bodyHashRequired = exactPath
+        ? exactPath.requireBodyHash === true
+        : requireBodyHashMethods?.map(normalizeMethod).includes(method) === true;
+      if (!allowAnyTarget && bodyHashRequired && !bodyHash) {
+        return this.deniedNip98(capability, "NIP-98 body hash is required for this method", { parsed, method, allowedMethods }, 400);
+      }
     }
-    const bodyHashRequired = exactPath
-      ? exactPath.requireBodyHash === true
-      : requireBodyHashMethods?.map(normalizeMethod).includes(method) === true;
-    if (!allowAnyTarget && bodyHashRequired && !bodyHash) {
-      return this.deniedNip98(authorized.capability, "NIP-98 body hash is required for this method", { parsed, method, allowedMethods }, 400);
+    return { parsed, method, bodyHash, allowAnyTarget, exactPath };
+  }
+
+  private async handleNip98(request: Request): Promise<Response> {
+    const body = await parseBody(request);
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    const authorized = await this.authorize(request, "nip98.sign", sessionId);
+    if (authorized instanceof Response) return authorized;
+    const targetUrl = typeof body.url === "string" ? body.url.trim() : "";
+    const method = typeof body.method === "string" ? normalizeMethod(body.method) : "";
+    const bodyHash = typeof body.bodyHash === "string" ? normalizeHex(body.bodyHash) : undefined;
+    const extraTags = parseNip98ExtraTags(body.tags);
+    const evaluated = this.evaluateNip98Policy(authorized.capability, {
+      targetUrl,
+      method,
+      bodyHash,
+      requireBodyHashCheck: true,
+      extraTagsInvalid: !extraTags,
+    });
+    if (evaluated instanceof Response) return evaluated;
+    if (!extraTags) {
+      return this.deniedNip98(authorized.capability, "tags must be an array of two-string tuples", { parsed: evaluated.parsed, method }, 400);
     }
+    const { parsed, allowAnyTarget, exactPath } = evaluated;
     const createdAt = Math.floor(this.now() / 1000);
     // A learning delegation tag is signed only on allowlisted learning routes with the operator-mapped delegation
     // (whatever the target policy); every other extra tag keeps the exact-path challenge policy.

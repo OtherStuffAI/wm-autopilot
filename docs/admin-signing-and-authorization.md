@@ -76,6 +76,16 @@ dedicated login/install challenge protocols, key custody and wallet budgets rema
 separate boundaries. If a dedicated request fails, record its safe error code,
 mode and stale reasons before considering a source correction.
 
+Host Flight Deck transport (`transport_prepare` and `transport_request`) reuses
+the broker's live effective NIP-98 policy evaluator without consuming a second
+nonce. In Full Agent mode (or under explicit custom policies or live admin
+discovery), sessions can explicitly address other workspaces and discovery routes
+on their approved NStack connection while NStack enforces membership and
+channel/storage ACLs. Transport still intersects that authority with the
+approved connection, Flight Deck/storage route namespace, E1 encrypted-workspace
+boundaries, and bound `record-sync` rules; downgrading or reissuing a capability
+rejects pre-signed requests on execution.
+
 ## Autopilot API inventory
 
 `admin-signing-policy.ts` defines the supported administrative family boundary;

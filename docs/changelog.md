@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-10 — Cross-workspace Flight Deck transport aligned with effective signing authority
+
+- Align host Flight Deck transport (`transport_prepare` and `transport_request` on `/api/mcp/wingman/flightdeck`) with the authenticated session capability's effective server-side NIP-98 signing policy via a read-only, non-nonce-consuming broker evaluator (`CapabilityBroker.authorizeTransportTarget`), reusing the exact policy logic from `/api/mcp/capabilities/nip98`.
+- Allow explicit cross-workspace requests and workspace/service discovery (`GET /api/v4/flightdeck-pg/workspaces`, `GET /api/v4/flightdeck-pg/service`, `/api/v4/flightdeck-pg/workspaces/<workspaceId>/*`, `/api/v4/storage/*`) on the session's approved NStack connection whenever the effective capability permits them (including `full-agent`, custom policies, and live admin discovery), while NStack remains authoritative for membership and channel/storage ACLs.
+- Keep transport strictly bounded even under `full-agent`: fail closed when no approved `BackendConnectionRecord` is bound (preventing raw `fetch` or redirect fallback), enforce Flight Deck PG and storage route namespaces relative to any configured base path, reject path traversal/ambiguous encodings and non-FlightDeck Tower paths, block E1 encrypted target workspaces (`409 unsupported_crypto_capability`) on both workspace routes and storage workspace headers, keep bounded and cross-workspace `record-sync` bound to the session workspace, and verify exact bot/URL/method/body-hash signatures plus active session capability binding when present.
+- Thread HTTP method and destination workspace metadata through `RemoteTowerTransport.prepare` and storage upload/download requests, and stop CLI dispatch defaults from inheriting bound-workspace channel/scope/thread/task IDs when `--workspace` targets another workspace.
+- Server source change: requires an operator-authorized Autopilot restart to activate on a running instance.
+
 ## 2026-12-08 — Inbox defaults retry safety
 
 - The Inbox channel defaults builder uses the capture's immutable `captured_at` for the preparation lease, so a retry after a lost response is byte-identical and replays instead of answering `mutation_id_reused`. The mutation id now also includes the preparation row version.

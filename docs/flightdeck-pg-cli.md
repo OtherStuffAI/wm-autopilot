@@ -71,6 +71,36 @@ The CLI respects `WINGMAN_URL` for Autopilot context and accepts `--url`,
 another Wingman instance: the broker intentionally rejects origins outside the
 session capability.
 
+## Cross-workspace host transport
+
+When a session uses host CLI transport (`transport_prepare` and
+`transport_request`), the session's bound workspace remains the default routing
+context, not a hard-coded transport ceiling. Autopilot evaluates each target
+against the session's live server-side NIP-98 capability (including `full-agent`,
+custom policies, and live admin discovery) on both preparation and execution
+against the selected HTTPS or FIPS endpoint URL, while NStack enforces
+workspace membership and channel/storage ACLs.
+
+Even when signing permits other workspaces on the configured NStack connection,
+host transport remains strictly bounded to:
+
+- the session's approved `BackendConnectionRecord` (no cross-server proxying,
+  no raw `fetch` fallback on missing connections, no redirects, and no HTTPS
+  fallback for FIPS connections);
+- Flight Deck PG and storage routes only (`GET /api/v4/flightdeck-pg/service`,
+  `GET /api/v4/flightdeck-pg/workspaces`, `/api/v4/flightdeck-pg/workspaces/<id>/*`,
+  and `/api/v4/storage/*`, relative to any configured connection base path),
+  excluding cross-workspace `record-sync` routes;
+- non-E1 workspaces for plaintext native sessions (`409 unsupported_crypto_capability`
+  if a workspace route or `x-flightdeck-pg-workspace-id` header targets an E1
+  workspace).
+
+When passing `--workspace <other-workspace-id>`, the CLI does not inherit
+bound-workspace `--channel`, `--scope`, `--thread`, or `--task` defaults; pass
+explicit destination metadata (such as `--channel` on cross-workspace file
+uploads). Storage upload (`PUT /api/v4/storage/<id>` and `/complete`) and
+download requests carry the explicit `x-flightdeck-pg-workspace-id` header.
+
 The retired `wingman board ...` production path has been removed; missing PG coverage returns explicit route-gap errors instead of using local mirrored state.
 
 Validation:

@@ -1041,6 +1041,7 @@ const documentDirectStore = new DocumentDirectStore();
 
 const wingmanMcpApiHandler = createWingmanMcpApiHandler({
   freshAppTools:createFreshAppToolHandler({host:()=>appConsumerHost,broker:capabilityBroker,session:id=>manager.getSession(id)??null}),
+  authorizeFlightDeckTransport: (request, input) => capabilityBroker.authorizeTransportTarget(request, input),
   getSession: (sid: string) => manager.getSession(sid) ?? workspaceE1.executors.get(sid),
   workspaceE1Tools: workspaceE1Runtime.toolGateway,
   isWorkspaceE1Expected: (workspaceId) => workspaceE1.expectations.isEncryptedExpected(workspaceId),

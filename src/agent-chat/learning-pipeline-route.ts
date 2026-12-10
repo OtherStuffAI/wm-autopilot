@@ -20,7 +20,7 @@ export function parseLearningPipelineCommand(body: string): { action: LearningAc
  */
 export async function signLearningNip98(identity: FlightDeckPgBotIdentity, url: string, method: string, grantId: string,
   context: { backendConnectionId?: string | null; subscriptionId?: string | null }): Promise<string> {
-  const actualUrl = identity.towerTransport ? (await identity.towerTransport.prepare(url)).toString() : await prepareTowerRequestUrl(url, context);
+  const actualUrl = identity.towerTransport ? (await identity.towerTransport.prepare(url, method)).toString() : await prepareTowerRequestUrl(url, context);
   const tags = [["u", actualUrl], ["method", method], ["nonce", randomBytes(16).toString("hex")], ["learning_grant_id", grantId]];
   const template = { kind: 27235, created_at: Math.floor(Date.now() / 1000), content: "", tags };
   const event = "botSecret" in identity ? finalizeEvent(template, identity.botSecret) : await identity.signNostrEvent(template);

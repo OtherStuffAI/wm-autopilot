@@ -850,7 +850,11 @@ export class FlightDeckPgClient {
       if (downloadUrl) {
         const identity = this.config.botIdentity;
         const actual = new URL("towerTransport" in identity && identity.towerTransport
-          ? await identity.towerTransport.prepare(new URL(`/api/v4/storage/${encodeURIComponent(objectId)}/content`, this.config.towerUrl).href)
+          ? await identity.towerTransport.prepare(
+            new URL(`/api/v4/storage/${encodeURIComponent(objectId)}/content`, this.config.towerUrl).href,
+            'GET',
+            { 'x-flightdeck-pg-workspace-id': workspaceId },
+          )
           : await prepareTowerRequestUrl(this.config.towerUrl, this.config));
         if (actual.hostname.endsWith(".fips")) return this.downloadStorageObjectContent(workspaceId, objectId);
         const downloaded = await this.fetchImpl(downloadUrl);
@@ -889,6 +893,7 @@ export class FlightDeckPgClient {
     }
     const authorization = await signFlightDeckPgBotRequest({
       backendConnectionId: this.config.backendConnectionId, subscriptionId: this.config.subscriptionId,
+      workspaceId,
       botIdentity: this.config.botIdentity,
       url: url.toString(),
       method,

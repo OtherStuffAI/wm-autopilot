@@ -499,13 +499,15 @@ export function buildFlightDeckPgUrl(
 export async function signFlightDeckPgBotRequest(params: {
   backendConnectionId?: string | null;
   subscriptionId?: string | null;
+  workspaceId?: string | null;
   botIdentity: RuntimeBotIdentity;
   url: string;
   method: string;
   body?: unknown;
 }): Promise<string> {
+  const prepareHeaders = params.workspaceId ? { "x-flightdeck-pg-workspace-id": params.workspaceId } : undefined;
   const actualUrl = "towerTransport" in params.botIdentity && params.botIdentity.towerTransport
-    ? await params.botIdentity.towerTransport.prepare(params.url)
+    ? await params.botIdentity.towerTransport.prepare(params.url, params.method, prepareHeaders)
     : await prepareTowerRequestUrl(params.url, params);
   if ('signNip98' in params.botIdentity) {
     return await params.botIdentity.signNip98({
@@ -1605,6 +1607,7 @@ export async function uploadFlightDeckPgStorageObject(params: {
   const uploadUrl = buildFlightDeckPgUrl(params.backendBaseUrl, uploadPath);
   const uploadBody = { base64_data: Buffer.from(params.content).toString('base64') };
   const uploadAuthorization = await signFlightDeckPgBotRequest({ backendConnectionId: params.backendConnectionId, subscriptionId: params.subscriptionId,
+    workspaceId: params.workspaceId,
     botIdentity: params.botIdentity,
     url: uploadUrl,
     method: 'PUT',
@@ -1616,6 +1619,7 @@ export async function uploadFlightDeckPgStorageObject(params: {
       Accept: 'application/json',
       Authorization: uploadAuthorization,
       'Content-Type': 'application/json',
+      'x-flightdeck-pg-workspace-id': params.workspaceId,
     },
     body: JSON.stringify(uploadBody),
     signal: params.signal,
@@ -1632,6 +1636,7 @@ export async function uploadFlightDeckPgStorageObject(params: {
     sha256_hex: createHash('sha256').update(params.content).digest('hex'),
   };
   const completeAuthorization = await signFlightDeckPgBotRequest({ backendConnectionId: params.backendConnectionId, subscriptionId: params.subscriptionId,
+    workspaceId: params.workspaceId,
     botIdentity: params.botIdentity,
     url: completeUrl,
     method: 'POST',
@@ -1643,6 +1648,7 @@ export async function uploadFlightDeckPgStorageObject(params: {
       Accept: 'application/json',
       Authorization: completeAuthorization,
       'Content-Type': 'application/json',
+      'x-flightdeck-pg-workspace-id': params.workspaceId,
     },
     body: JSON.stringify(completeBody),
     signal: params.signal,

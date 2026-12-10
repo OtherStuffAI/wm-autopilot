@@ -355,7 +355,13 @@ async function dispatch(client: FlightDeckPgClient, args: string[], flags: FlagM
 async function resolveCommandDefaults(client: FlightDeckPgClient, args: string[], flags: FlagMap): Promise<FlightDeckPgCliDefaults> {
   if (!commandUsesDispatchContext(args) || hasAllRequiredDispatchFlags(args, flags)) return {};
   const context = await client.context();
-  return parseDispatchDefaults(context);
+  const defaults = parseDispatchDefaults(context);
+  // Never inherit channel/scope/thread/task defaults from the bound workspace into another workspace.
+  const explicitWorkspace = stringFlag(flags, '--workspace');
+  if (explicitWorkspace && explicitWorkspace !== defaults.workspaceId) {
+    return {};
+  }
+  return defaults;
 }
 
 function commandUsesDispatchContext(args: string[]): boolean {

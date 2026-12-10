@@ -73,7 +73,7 @@ export async function signStrictNip98(context: AgentInboxRequestContext, url: st
   const actualUrl = context.fetchImpl
     ? url
     : 'towerTransport' in identity && identity.towerTransport
-      ? (await identity.towerTransport.prepare(url)).toString()
+      ? (await identity.towerTransport.prepare(url, method)).toString()
       : await prepareTowerRequestUrl(url, { backendConnectionId: context.backendConnectionId, subscriptionId: context.subscriptionId });
   if ('signNip98' in identity) {
     // The broker binds the body hash when a body is present and always adds a unique nonce.
