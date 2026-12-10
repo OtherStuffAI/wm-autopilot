@@ -4,6 +4,7 @@ import { runSessionQueueCli } from "./session-queue";
 import { runFlightDeckPgCli } from '../src/flightdeck-pg/cli';
 import { runForgejoCli } from '../src/forgejo/cli';
 import { runDispatchCli } from './dispatch';
+import { runTopicsCli } from '../src/topics/cli';
 
 function usage(): never {
   console.log(`Ambulando CLI (wingman compatible)
@@ -11,6 +12,7 @@ function usage(): never {
 Usage:
   ambulando flightdeck <command> [options]
   ambulando forgejo issues <list|read|create|comment> [options]
+  ambulando topics <find|show|source|status|init|clear> [options]
   ambulando dispatch [create|status|list|inbox|acknowledge|close|retry] [options]
   ambulando session queue list [--session <id>]
   ambulando session queue reconcile <item-id> --revision <revision> --claim-token <token> --resolution accepted|retry --reason <text>
@@ -33,6 +35,9 @@ async function main() {
   }
   if (command === 'dispatch') {
     process.exit(await runDispatchCli(rest));
+  }
+  if (command === 'topics') {
+    process.exit(await runTopicsCli(rest, { stdout: (text) => console.log(text), stderr: (text) => console.error(text) }));
   }
   if (command === 'forgejo') {
     const result = await runForgejoCli(rest, {
