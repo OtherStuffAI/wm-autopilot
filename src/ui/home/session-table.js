@@ -220,18 +220,7 @@ function createSortableHeaderCell(column, sessionSort, onSessionSortChange) {
 }
 
 export function createSessionTable(orderedSessions, deps) {
-  const {
-    state,
-    sessionSort,
-    onSessionSortChange,
-    getSessionDisplayName,
-    promptRenameSession,
-    escapeHtml = defaultEscapeHtml,
-    isSessionActionPending,
-    renderSessionActions,
-    emptyLabel = 'No active sessions',
-  } = deps;
-
+  const { sessionSort, onSessionSortChange, emptyLabel = "No active sessions" } = deps;
   const table = document.createElement("table");
   table.className = "session-table";
   table.setAttribute("aria-label", "Live agent sessions");
@@ -264,65 +253,69 @@ export function createSessionTable(orderedSessions, deps) {
     return table;
   }
 
-  orderedSessions.forEach((session) => {
-    const row = document.createElement("tr");
-    const displayName = getSessionDisplayName(session);
-    const statusPresentation = resolveHomeSessionStatus(session);
-
-    row.innerHTML = `
-      <td class="actions-cell"></td>
-      <td class="session-name-cell">
-        <span class="session-name-text">${escapeHtml(displayName)}</span>
-        <button type="button" class="wm-link-button session-name-edit" data-action="rename-session">Edit</button>
-      </td>
-      <td title="${escapeHtml(session.startedAt ?? "")}">${escapeHtml(formatSessionStartedAt(session.startedAt))}</td>
-      <td title="${escapeHtml(session.lastUpdatedAt ?? "")}">${escapeHtml(formatSessionStartedAt(session.lastUpdatedAt))}</td>
-      <td class="directory-cell"></td>
-      <td>${escapeHtml(getSessionAgentLabel(session) ?? session.agent)}</td>
-      <td class="model-cell"></td>
-      <td class="session-status-cell">
-        <span class="session-status" data-status="${escapeHtml(statusPresentation.key)}" title="${escapeHtml(statusPresentation.description)}" aria-label="${escapeHtml(statusPresentation.description)}">
-          <span class="session-status__label">${escapeHtml(statusPresentation.label)}</span>
-        </span>
-      </td>
-    `;
-
-    const directoryCell = row.querySelector(".directory-cell");
-    if (directoryCell) {
-      const directoryValue = getSessionDirectoryValue(session, state.config?.defaultDirectory);
-      directoryCell.textContent = formatSessionDirectoryDisplay(directoryValue);
-      if (directoryValue !== "-") {
-        directoryCell.title = directoryValue;
-      } else {
-        directoryCell.removeAttribute("title");
-      }
-    }
-
-    const modelCell = row.querySelector(".model-cell");
-    if (modelCell) {
-      const model = getSessionModelDisplay(session);
-      modelCell.textContent = model.value;
-      modelCell.title = model.title;
-      modelCell.dataset.confirmed = model.confirmed ? "true" : "false";
-    }
-
-    const renameButton = row.querySelector('[data-action="rename-session"]');
-    if (renameButton instanceof HTMLButtonElement) {
-      renameButton.disabled = isSessionActionPending(session.id);
-      renameButton.addEventListener("click", (event) => {
-        event.preventDefault();
-        promptRenameSession(session);
-      });
-    }
-
-    const actionsCell = row.querySelector(".actions-cell");
-    if (actionsCell) {
-      renderSessionActions(actionsCell, session);
-    }
-
-    tbody.append(row);
-  });
-
+  orderedSessions.forEach((session) => tbody.append(createSessionRow(session, deps)));
   table.append(tbody);
   return table;
+}
+
+export function createSessionRow(session, deps) {
+  const {
+    state, getSessionDisplayName, promptRenameSession, escapeHtml = defaultEscapeHtml,
+    isSessionActionPending, renderSessionActions,
+  } = deps;
+  const row = document.createElement("tr");
+  const displayName = getSessionDisplayName(session);
+  const statusPresentation = resolveHomeSessionStatus(session);
+
+  row.innerHTML = `
+    <td class="actions-cell"></td>
+    <td class="session-name-cell">
+      <span class="session-name-text">${escapeHtml(displayName)}</span>
+      <button type="button" class="wm-link-button session-name-edit" data-action="rename-session">Edit</button>
+    </td>
+    <td title="${escapeHtml(session.startedAt ?? "")}">${escapeHtml(formatSessionStartedAt(session.startedAt))}</td>
+    <td title="${escapeHtml(session.lastUpdatedAt ?? "")}">${escapeHtml(formatSessionStartedAt(session.lastUpdatedAt))}</td>
+    <td class="directory-cell"></td>
+    <td>${escapeHtml(getSessionAgentLabel(session) ?? session.agent)}</td>
+    <td class="model-cell"></td>
+    <td class="session-status-cell">
+      <span class="session-status" data-status="${escapeHtml(statusPresentation.key)}" title="${escapeHtml(statusPresentation.description)}" aria-label="${escapeHtml(statusPresentation.description)}">
+        <span class="session-status__label">${escapeHtml(statusPresentation.label)}</span>
+      </span>
+    </td>
+  `;
+
+  const directoryCell = row.querySelector(".directory-cell");
+  if (directoryCell) {
+    const directoryValue = getSessionDirectoryValue(session, state.config?.defaultDirectory);
+    directoryCell.textContent = formatSessionDirectoryDisplay(directoryValue);
+    if (directoryValue !== "-") {
+      directoryCell.title = directoryValue;
+    } else {
+      directoryCell.removeAttribute("title");
+    }
+  }
+
+  const modelCell = row.querySelector(".model-cell");
+  if (modelCell) {
+    const model = getSessionModelDisplay(session);
+    modelCell.textContent = model.value;
+    modelCell.title = model.title;
+    modelCell.dataset.confirmed = model.confirmed ? "true" : "false";
+  }
+
+  const renameButton = row.querySelector('[data-action="rename-session"]');
+  if (renameButton instanceof HTMLButtonElement) {
+    renameButton.disabled = isSessionActionPending(session.id);
+    renameButton.addEventListener("click", (event) => {
+      event.preventDefault();
+      promptRenameSession(session);
+    });
+  }
+
+  const actionsCell = row.querySelector(".actions-cell");
+  if (actionsCell) {
+    renderSessionActions(actionsCell, session);
+  }
+  return row;
 }

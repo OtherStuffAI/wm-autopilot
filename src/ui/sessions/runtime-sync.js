@@ -118,7 +118,7 @@ export function initSessionRuntimeSync({
   async function fetchSessions(options = {}) {
     const { waitForActiveSessionDetails = true } = options;
     const sessionState = sessionsStore();
-    await sessionState.sync();
+    if (await sessionState.sync() === false) return;
 
     if (sessionState.items.length === 0 && !sessionState.initialized) {
       if (getCurrentRoute() !== "home") {

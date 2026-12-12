@@ -1,5 +1,6 @@
 import {
   createSessionTable,
+  createSessionRow,
   formatSessionDirectoryDisplay,
   formatSessionStartedAt,
   getSessionDirectoryValue,
@@ -10,6 +11,7 @@ import {
   filterSessionsForHomeGroup,
   HOME_SESSION_GROUPS,
 } from "./session-groups.js";
+import { reconcileSessionRows, syncIdentityOptions } from "./session-rows.js";
 import { createSessionGroupTabs } from "./session-group-tabs.js";
 import { canResumeNativeAgentSession } from "./native-session-resume.js";
 import { createBulkCloseAutoSessionsButton } from "./bulk-close-auto-sessions.js";
@@ -208,8 +210,6 @@ export function createLiveAgentsSection(deps) {
   const {
     state,
     sessionsStore,
-    getCurrentRoute,
-    render,
     openDialog,
     buildSessionFilterOptions,
     fetchSessions,
@@ -239,13 +239,15 @@ export function createLiveAgentsSection(deps) {
   const liveTitle = document.createElement("h2");
   liveTitle.textContent = "Live Sessions";
 
-  const groupCounts = countSessionsByHomeGroup(sessionsStore().items);
-  const totalCount = Object.values(groupCounts).reduce((sum, count) => sum + Number(count ?? 0), 0);
+  const liveSessions = () => sessionsStore().filteredSessions.filter(deps.isSessionActive);
+  const groupCounts = countSessionsByHomeGroup(liveSessions());
   const badge = document.createElement("span");
   badge.className = "wm-home-quadrant__badge";
-  badge.textContent = String(totalCount);
-  badge.setAttribute("aria-label", `${totalCount} live session${totalCount === 1 ? "" : "s"}`);
-  titleWrap.append(liveTitle, badge);
+  const freshness = document.createElement("span");
+  freshness.setAttribute("role", "status");
+  freshness.setAttribute("aria-live", "polite");
+  freshness.dataset.testid = "session-freshness";
+  titleWrap.append(liveTitle, badge, freshness);
 
   const collapseIcon = document.createElement("span");
   collapseIcon.className = "wm-home-quadrant__collapse";
@@ -300,28 +302,17 @@ export function createLiveAgentsSection(deps) {
     filterLabel.textContent = "Identities";
 
     const filterSelect = document.createElement("select");
+    filterSelect.setAttribute("aria-label", "Identities");
+    filterSelect.dataset.testid = "session-identity";
     filterSelect.className = "wm-select";
-    buildSessionFilterOptions().forEach((option) => {
-      const opt = document.createElement("option");
-      opt.value = option.value;
-      opt.textContent = option.label;
-      if (option.value === sessionsStore().filters.npub) {
-        opt.selected = true;
-      }
-      filterSelect.append(opt);
-    });
     filterSelect.addEventListener("change", (event) => {
       const target = event.target;
       const value = target instanceof HTMLSelectElement && target.value ? target.value : "all";
       const store = sessionsStore();
       store.filters.npub = value;
       store.filters.initialized = true;
-      void fetchSessions().then(() => {
-        const route = getCurrentRoute();
-        if (route === "home" || route === "live") {
-          render();
-        }
-      });
+      liveContent.refreshSessions();
+      void fetchSessions();
     });
 
     filterLabel.append(filterSelect);
@@ -356,38 +347,52 @@ export function createLiveAgentsSection(deps) {
     : HOME_SESSION_GROUPS[0].id;
   const activeGroupDef =
     HOME_SESSION_GROUPS.find((group) => group.id === activeGroup) ?? HOME_SESSION_GROUPS[0];
-  const groupedSessions = filterSessionsForHomeGroup(sessionsStore().items, activeGroup);
-  const orderedSessions = sortSessions(groupedSessions, sessionSort, {
-    getSessionDisplayName: deps.getSessionDisplayName,
-    isSessionActive: deps.isSessionActive,
-    defaultDirectory: state.config?.defaultDirectory,
-  });
-
   const groupTabs = createSessionGroupTabs(activeGroup, groupCounts, onSessionGroupChange);
-  const renderCards = shouldRenderSessionCards();
-
-  liveContent.append(groupTabs, actions);
-  if (renderCards) {
-    liveContent.append(
-      createSessionCards(orderedSessions, {
-        ...deps,
-        emptyLabel: activeGroupDef.emptyLabel,
-      }),
-    );
-  } else {
-    const tableContainer = document.createElement("div");
-    tableContainer.className = "wm-table-container session-table-wrapper";
-    tableContainer.append(
-      createSessionTable(orderedSessions, {
-        ...deps,
-        renderSessionActions: (target, session) => renderSessionActions(target, session, deps),
-        emptyLabel: activeGroupDef.emptyLabel,
-      }),
-    );
-    liveContent.append(tableContainer);
+  const cards = shouldRenderSessionCards();
+  const rowDeps = {
+    ...deps,
+    renderSessionActions: (target, session) => renderSessionActions(target, session, deps),
+    promptRenameSession: (session) => deps.promptRenameSession(sessionsStore().getById(session.id)),
+    emptyLabel: activeGroupDef.emptyLabel,
+  };
+  const list = cards ? createSessionCards([], rowDeps) : createSessionTable([], rowDeps);
+  const container = cards ? list : document.createElement("div");
+  if (!cards) {
+    container.className = "wm-table-container session-table-wrapper";
+    container.append(list);
   }
-  liveCard.append(liveContent);
+  liveContent.append(groupTabs, actions, container);
+  const rows = cards ? list : list.tBodies[0];
+  const empty = rows.firstElementChild;
+  const buildRow = (session) => cards
+    ? createSessionCards([session], rowDeps).firstElementChild
+    : createSessionRow(session, rowDeps);
 
+  liveContent.refreshSessions = () => {
+    const store = sessionsStore();
+    const message = store.connected && store.fresh ? "" : "Reconnecting…";
+    if (freshness.textContent !== message) freshness.textContent = message;
+    const filter = actions.querySelector("select");
+    if (filter) syncIdentityOptions(filter, buildSessionFilterOptions(), store.filters.npub);
+    const sessions = liveSessions();
+    const counts = countSessionsByHomeGroup(sessions);
+    if (badge.textContent !== String(sessions.length)) {
+      badge.textContent = String(sessions.length);
+      badge.setAttribute("aria-label", `${sessions.length} live sessions`);
+    }
+    for (const tab of groupTabs.querySelectorAll("[data-group-id]")) {
+      const count = tab.querySelector(".wm-home-session-group__count");
+      const value = String(counts[tab.dataset.groupId]);
+      if (count.textContent !== value) count.textContent = value;
+    }
+    const ordered = sortSessions(filterSessionsForHomeGroup(sessions, activeGroup), sessionSort, {
+      ...deps,
+      defaultDirectory: state.config?.defaultDirectory,
+    });
+    reconcileSessionRows(rows, ordered, buildRow, empty, deps);
+  };
+  liveContent.refreshSessions();
+  liveCard.append(liveContent);
   setCollapsed(false);
   return liveCard;
 }

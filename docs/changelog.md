@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-12 (build 69)
+
+- Home keeps live session rows and mobile cards mounted while activity, names, models, timestamps and group counts change. Stopped and crashed sessions leave the list immediately on termination events.
+- Active means the harness is running a turn. Idle means the harness is stable and waiting for input. Starting sessions are labelled separately.
+- Reconnect and tab wake reconcile missed changes against the session list. A Reconnecting indicator remains visible while the stream or snapshot is unavailable. Routine events update Dexie without refreshing the full list.
+- An operator restart and browser reload activate the new static asset version.
+
 ## 2026-12-10 — Cross-workspace Flight Deck transport aligned with effective signing authority
 
 - Align host Flight Deck transport (`transport_prepare` and `transport_request` on `/api/mcp/wingman/flightdeck`) with the authenticated session capability's effective server-side NIP-98 signing policy via a read-only, non-nonce-consuming broker evaluator (`CapabilityBroker.authorizeTransportTarget`), reusing the exact policy logic from `/api/mcp/capabilities/nip98`.

@@ -174,6 +174,8 @@ export function createAppRenderer({
     if (currentRoute === "live") {
       reconcileLiveSessionUi();
       updateAgentStatusIndicators();
+    } else if (currentRoute === "home") {
+      document.getElementById("live-agents-content")?.refreshSessions?.();
     } else if (shouldFullRenderOnSessionUpdate(currentRoute)) {
       render();
     } else {

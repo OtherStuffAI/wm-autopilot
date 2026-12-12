@@ -34,6 +34,10 @@ export function resolveHomeSessionStatus(session) {
     };
   }
 
+  if (lifecycleStatus === "starting") {
+    return { key: "online", label: "Starting", description: "Session is starting." };
+  }
+
   if (runtimeStatus === "running") {
     return {
       key: "active",
@@ -42,13 +46,11 @@ export function resolveHomeSessionStatus(session) {
     };
   }
 
-  if (runtimeStatus === "stable" || lifecycleStatus === "starting") {
+  if (runtimeStatus === "stable") {
     return {
       key: "online",
-      label: "Online",
-      description: lifecycleStatus === "starting"
-        ? "Session is starting and will accept input when ready."
-        : "Session is on and waiting for input.",
+      label: "Idle",
+      description: "Waiting for input.",
     };
   }
 

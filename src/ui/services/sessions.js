@@ -14,7 +14,7 @@ export async function fetchSessionsApi(options = {}) {
   const query = options.npub && options.npub !== "all"
     ? `?npub=${encodeURIComponent(options.npub)}`
     : "";
-  const response = await fetch(`/api/sessions${query}`);
+  const response = await fetch(`/api/sessions${query}`, { signal: AbortSignal.timeout(15_000) });
 
   if (response.status === 401) {
     return { unauthorized: true, sessions: [], identities: [], filters: null };

@@ -292,15 +292,17 @@ export const ApiSessionStore = {
   },
 
   /** Bulk upsert sessions from API response. Replaces cache with server truth. */
-  async upsertMany(sessions) {
+  async upsertMany(sessions, current = () => true) {
     if (!Array.isArray(sessions)) return;
     await db.transaction("rw", db.apiSessions, async () => {
+      if (!current()) return;
       await db.apiSessions.clear();
       if (sessions.length > 0) {
         await db.apiSessions.bulkPut(
           sessions.map((s) => ({ ...s, updatedAt: new Date().toISOString() })),
         );
       }
+      if (!current()) Dexie.currentTransaction.abort();
     });
   },
 
@@ -317,18 +319,14 @@ export const ApiSessionStore = {
       return null;
     }
 
-    const existing = await db.apiSessions.get(id);
-    if (!existing) {
-      return null;
-    }
-
-    const next = {
-      ...existing,
-      ...updates,
-      updatedAt: new Date().toISOString(),
-    };
-    await db.apiSessions.put(next);
-    return next;
+    return db.transaction("rw", db.apiSessions, async () => {
+      const existing = await db.apiSessions.get(id);
+      if (!existing) return null;
+      if (Object.keys(updates).every((key) => existing[key] === updates[key])) return existing;
+      const next = { ...existing, ...updates, updatedAt: new Date().toISOString() };
+      await db.apiSessions.put(next);
+      return next;
+    });
   },
 
   /** Remove a single session by id. */

@@ -1,17 +1,6 @@
-/**
- * Sessions Alpine Store
- *
- * Registers Alpine.store("sessions") backed by Dexie for instant page loads.
- * Follows the nightwatch store pattern:
- *   Alpine store + Dexie liveQuery subscription.
- *
- * Data flow:
- *   sync() -> fetchSessionsApi() -> ApiSessionStore.upsertMany() -> liveQuery fires -> this.items updates
- */
-
 import Alpine from "/vendor/alpinejs/module.esm.js";
 import { Dexie, ApiSessionStore, SessionAttentionStore } from "../live/db.js";
-import { fetchSessionsApi } from "../services/sessions.js";
+import { fetchSessionsApi, fetchSessionApi } from "../services/sessions.js";
 import { resolveSessionOwnerNpub, sessionMatchesOwnerFilter } from "./ownership.js";
 import { sortSessionsForTabs } from "./session-order.js";
 
@@ -46,8 +35,59 @@ export function initSessionsStore({
   onSessionCompleted,
   syncOnInit = true,
 }) {
+  let snapshot;
+  const details = new Map();
   Alpine.store("sessions", {
-    // ----- State -----
+    connected: false,
+    fresh: false,
+    setConnection(connected) {
+      details.clear();
+      snapshot = null;
+      this.connected = connected;
+      this.fresh = false;
+      onItemsChanged?.(this.items);
+    },
+
+    async refreshDetails(id) {
+      const token = {};
+      details.set(id, token);
+      try {
+        const session = await fetchSessionApi(id);
+        if (details.get(id) !== token) return;
+        if (session?.id !== id) throw new Error("Session detail unavailable");
+        // Stream messages omit these fields. Never overwrite newer runtime events.
+        const { lastUpdatedAt, model, runningModel } = session;
+        await ApiSessionStore.patchSession(id, { lastUpdatedAt, model, runningModel });
+      } finally {
+        if (details.get(id) === token) details.delete(id);
+      }
+    },
+
+    async applyEvent(event) {
+      const { sessionId, type, status, name } = event;
+      if (!sessionId) return;
+      details.delete(sessionId);
+      const deleted = type === "session-deleted";
+      const stopped = type === "session-stopped";
+      if (!deleted && !stopped && type !== "session-updated") return;
+      const changes = stopped ? { status: "stopped" } : {};
+      if (status === "running" || status === "stable") changes.agentRuntimeStatus = status;
+      if (typeof name === "string") changes.name = name;
+      // A snapshot already on the wire predates this ordered stream event.
+      if (snapshot) {
+        const prior = snapshot.events.get(sessionId);
+        if (prior !== null) snapshot.events.set(sessionId, deleted ? null : { ...prior, ...changes });
+      }
+      try {
+        if (deleted) await ApiSessionStore.remove(sessionId);
+        else await ApiSessionStore.patchSession(sessionId, changes);
+      } catch (error) {
+        this.fresh = false;
+        onItemsChanged?.(this.items);
+        throw error;
+      }
+    },
+
     items: [],
     loading: false,
     initialized: false,
@@ -64,8 +104,6 @@ export function initSessionsStore({
     _attentionLiveQuerySub: null,
     _attentionReconcile: Promise.resolve(),
     _completionNotificationsReady: false,
-
-    // ----- Lifecycle -----
 
     /** Load from Dexie cache instantly, then background-sync from API. */
     async init() {
@@ -113,6 +151,8 @@ export function initSessionsStore({
           }
         },
         error: (err) => {
+          this.fresh = false;
+          onItemsChanged?.(this.items);
           console.error("[sessions-store] liveQuery error:", err);
         },
       });
@@ -153,15 +193,16 @@ export function initSessionsStore({
       return this._attentionReconcile;
     },
 
-    // ----- Server sync -----
-
     /**
      * Fetch fresh data from API and write to Dexie (triggers liveQuery).
      * Handles filter logic, identity updates, and cleanup.
      */
     async sync() {
       const identity = getIdentity();
-      const viewerNormalized = normaliseNpub(identity.npub);
+      const request = { events: new Map() };
+      details.clear();
+      snapshot = request;
+      const current = () => snapshot === request;
 
       if (!this.filters.initialized) {
         this.filters.npub = "all";
@@ -172,7 +213,10 @@ export function initSessionsStore({
         const npubParam = activeFilter && activeFilter !== "all" ? activeFilter : undefined;
         const data = await fetchSessionsApi({ npub: npubParam });
 
-        if (!data) return;
+        if (!current() || activeFilter !== this.filters.npub) return false;
+        if (!Array.isArray(data?.sessions) || data.sessions.some((session) => !session?.id || !session.status)) {
+          throw new Error("Invalid session snapshot");
+        }
 
         // Handle 401
         if (data.unauthorized) {
@@ -185,29 +229,26 @@ export function initSessionsStore({
           this.lastActiveSessionId = null;
           await ApiSessionStore.clear();
           if (onUnauthorized) onUnauthorized();
-          return;
+          return false;
         }
 
-        const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+        const sessions = data.sessions.flatMap((session) => {
+          const update = request.events.get(session.id);
+          if (update === null) return [];
+          return [update ? { ...session, ...update } : session];
+        });
         const orderedSessions = sortSessionsForTabs(sessions);
         const identities = Array.isArray(data.identities) ? data.identities : [];
+        await ApiSessionStore.upsertMany(orderedSessions, current);
+        if (!current()) return false;
+        const cached = sortSessionsForTabs(await ApiSessionStore.getAll());
+        if (!current()) return false;
         this.identitySummaries = identities;
-
-        // The first authoritative sync establishes a no-sound baseline. Later
-        // running-to-stable transitions may notify while the browser is open.
-        await this._queueAttentionReconcile(orderedSessions, {
-          notify: this._completionNotificationsReady,
-        });
+        this.items = cached;
+        this.fresh = true;
+        await this._queueAttentionReconcile(cached);
+        if (!current()) return false;
         this._completionNotificationsReady = true;
-
-        // Write to Dexie — liveQuery fires -> this.items updates (async)
-        await ApiSessionStore.upsertMany(orderedSessions);
-        // Sync items immediately so callers see fresh data without
-        // waiting for the asynchronous liveQuery callback.
-        this.items = orderedSessions;
-        if (typeof onItemsChanged === "function") {
-          onItemsChanged(this.items);
-        }
 
         // Process identity updates for the viewer
         if (onIdentityUpdate) {
@@ -223,9 +264,17 @@ export function initSessionsStore({
           this.lastActiveSessionId = null;
         }
 
-        console.log(`[sessions-store] Synced ${orderedSessions.length} sessions from API`);
+        onItemsChanged?.(this.items);
+        return true;
       } catch (err) {
-        console.warn("[sessions-store] sync failed:", err);
+        if (current()) {
+          this.fresh = false;
+          onItemsChanged?.(this.items);
+          console.warn("[sessions-store] sync failed:", err);
+        }
+        return false;
+      } finally {
+        if (current()) snapshot = null;
       }
     },
 
@@ -290,8 +339,6 @@ export function initSessionsStore({
       this.filters.initialized = true;
     },
 
-    // ----- Actions -----
-
     /** Set the active session ID. */
     setActive(sessionId) {
       if (this.activeSessionId !== sessionId) {
@@ -312,14 +359,12 @@ export function initSessionsStore({
       return this.items.find((s) => s.id === id) ?? null;
     },
 
-    // ----- Computed -----
-
     /** Sessions filtered by current npub filter. */
     get filteredSessions() {
       const filter = this.filters.npub;
       if (!filter || filter === "all") return this.items;
       return this.items.filter(
-        (s) => sessionMatchesOwnerFilter(s, filter),
+        (s) => filter === "__anonymous__" ? !resolveSessionOwnerNpub(s) : sessionMatchesOwnerFilter(s, filter),
       );
     },
 
@@ -329,8 +374,6 @@ export function initSessionsStore({
         (s) => s.status === "running" || s.agentRuntimeStatus === "running",
       );
     },
-
-    // ----- Cleanup -----
 
     cleanup() {
       if (this._liveQuerySub) {

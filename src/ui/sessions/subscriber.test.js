@@ -97,7 +97,7 @@ describe("session subscriber", () => {
     source.readyState = FakeEventSource.OPEN;
     source.onopen?.();
 
-    currentTime = 15_000;
+    currentTime = 60_000;
     intervalCallback?.();
 
     expect(events).toEqual([{ type: "session-refresh", reason: "backstop-interval" }]);

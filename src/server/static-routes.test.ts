@@ -106,6 +106,7 @@ describe("createStaticRouteHandler", () => {
       "/live/archived-session-loader.js",
       "/live/archived-session-history.js",
       "/scheduler/form-support.js",
+      "/home/session-rows.js",
       "/sessions/actions-core.js",
       "/sessions/session-attention.js",
       "/sessions/session-agent-label.js",

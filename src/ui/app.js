@@ -56,7 +56,7 @@ import { restoreStartupIdentity } from "./startup/auth-startup.js";
 import { createSessionRuntimeActions } from "./sessions/runtime-actions.js";
 import { initSessionRuntimeSync } from "./sessions/runtime-sync.js";
 import { startSigningListener, stopSigningListener } from "./nip98/signing-listener.js";
-import { startSessionSubscriber, stopSessionSubscriber } from "./sessions/subscriber.js";
+import { bindSessionSubscription } from "./sessions/subscriber.js";
 import { buildSessionOrigin, createSessionLauncher } from "./helpers/session-launch.js";
 import { createSessionStartHandler } from "./helpers/session-post-start.js";
 import {
@@ -1436,56 +1436,6 @@ const triggerPullRefresh = () => {
 // These stubs remain for callers that haven't been updated yet.
 const syncAppsPolling = () => {};
 
-const pollSessions = async () => {
-  try {
-    const allSessions = sessionsStore().items;
-    const previousSessionCount = allSessions.length;
-    const previousSessionIds = allSessions.map(s => s.id).join(',');
-
-    await fetchSessions();
-
-    const updatedSessions = sessionsStore().items;
-    const currentSessionCount = updatedSessions.length;
-    const currentSessionIds = updatedSessions.map(s => s.id).join(',');
-    const sessionsChanged = previousSessionCount !== currentSessionCount || previousSessionIds !== currentSessionIds;
-
-    if (currentRoute === "home") {
-      // Only render on home route if sessions actually changed
-      if (sessionsChanged) {
-        render();
-      }
-      // Don't update status indicators on home route - they're not visible there
-      return;
-    }
-
-    if (currentRoute !== "live") {
-      return;
-    }
-
-    const activeId = sessionsStore().activeSessionId;
-    if (!activeId) {
-      // On live route with no active session, render to show empty state
-      render();
-    } else {
-      // On live route with active session:
-      // Only replace the live tabs bar if sessions changed (preserve listeners)
-      if (sessionsChanged && tabsVisible) {
-        refreshLiveTabsBar();
-      }
-      // - Incremental updates for conversation/logs are handled by fetchConversation and fetchLogs
-    }
-
-    updateAgentStatusIndicators();
-    
-  } catch (error) {
-    console.error("Failed to refresh sessions", error);
-  }
-};
-
-// Session polling has been replaced by Dexie-backed Alpine store with liveQuery.
-// These stubs remain for callers that haven't been updated yet.
-const startSessionPolling = () => {};
-const stopSessionPolling = () => {};
 const syncSessionPolling = () => {};
 
 const getSessionFallbackDirectory = () => {
@@ -2893,22 +2843,7 @@ dialog.addEventListener("cancel", (event) => {
     startSigningListener(state.identity.npub);
   }
 
-  // Live-refresh sessions via SSE so home page / nav update without reload
-  if (state.identity.authenticated) {
-    startSessionSubscriber({
-      onConnect: () => {
-        void fetchSessions({ waitForActiveSessionDetails: false });
-      },
-      onEvent: (event) => {
-        void fetchSessions({ waitForActiveSessionDetails: false }).then(() => {
-          if (event?.artifactIntent?.action === "open" && event.sessionId) {
-            openArtifactPane(event.sessionId);
-          }
-        });
-      },
-    });
-    window.addEventListener("wingman:identity-logout", () => stopSessionSubscriber(), { once: true });
-  }
+  bindSessionSubscription(() => state.identity, sessionsStore, fetchSessions, openArtifactPane);
 
   // Re-render with fresh server data
   render();
