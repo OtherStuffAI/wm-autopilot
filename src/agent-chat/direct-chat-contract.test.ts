@@ -104,6 +104,13 @@ describe('Agent Direct Chat contract', () => {
       historyCheckpointMessageId: 'm1', lastAgentMessageIdPublished: 'a1' });
     expect(followUp).toContain('polished response using GitHub-Flavored Markdown');
     expect(followUp).toContain('published verbatim to Flight Deck');
+    for (const prompt of [bootstrap, followUp]) {
+      expect(prompt).toContain("Markdown tags in finals do not notify agents");
+      expect(prompt).toContain("Only for an explicitly requested agent handoff");
+      expect(prompt).toContain("ambulando flightdeck chat reply --workspace <workspace> --channel <channel> --thread <thread>");
+      expect(prompt).toContain("--mentions-json");
+      expect(prompt).toContain("without repeating the request or tag");
+    }
     expect(followUp).not.toContain('FLIGHTDECK_REPLY_BEGIN');
     expect(followUp).not.toContain('# Metadata');
     expect(followUp).toContain('# History');

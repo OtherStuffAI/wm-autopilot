@@ -4,7 +4,11 @@ import { artefactContextSection } from "./artefact-dispatch-context";
 import { budgetDirectChatHistory } from "./direct-chat-history-budget";
 import type { DirectChatMessage } from './direct-chat-contract';
 
-const FINAL_RESPONSE_GUIDANCE = 'Answer normally with a polished response using GitHub-Flavored Markdown where useful. Your normal final response is published verbatim to Flight Deck. Address the fresh human question substantively; an old callback acknowledgement cannot answer it. Inspect the current queue when useful and explicitly consume exact items once incorporated with `wingman session queue consume <id> --revision <read revision> --reason <incorporation reason>`; listing alone does not consume. Old superseded work is history, not unfinished instructions; do not add a wrapper or envelope, invoke a reply helper, or enclose the whole response in a code fence.';
+const FINAL_RESPONSE_GUIDANCE = 'Answer normally with a polished response using GitHub-Flavored Markdown where useful. Your normal final response is published verbatim to Flight Deck. Address the fresh human question substantively; an old callback acknowledgement cannot answer it. Inspect the current queue when useful and explicitly consume exact items once incorporated with `wingman session queue consume <id> --revision <read revision> --reason <incorporation reason>`; listing alone does not consume. Old superseded work is history, not unfinished instructions; do not add a wrapper or envelope, or enclose the whole response in a code fence. ' +
+  "Markdown tags in finals do not notify agents. Never repost the final via a reply helper. " +
+  "Only for an explicitly requested agent handoff, verify the recipient npub and current route, then send the request once with " +
+  `ambulando flightdeck chat reply --workspace <workspace> --channel <channel> --thread <thread> --body "<request without tags>" --mentions-json '[{"type":"agent","npub":"<verified npub>","label":"<name>"}]' --json. ` +
+  "Never self-tag or echo a mention back automatically. Check delivery before retrying. Report the result in the final without repeating the request or tag.";
 
 export interface ModelFacingDirectChatAttachment {
   filename?: string;
