@@ -13,7 +13,7 @@ const payload = {
   caproverName: "tower", caproverTarget: "secondary", expectedServerUrl: "https://captain.example.com",
   expectedDomain: "tower.example.com", envVars: [{ key: "FCM_JSON", value: newSecret }], unsetKeys: ["FCM_JSON_FILE"],
 };
-function fixture() {
+function fixture(rootDomain: unknown = "apps.example.org", appName = "tower", notExposeAsWebApp = false) {
   let env: unknown = [{ key: "DATABASE_URL", value: existingSecret }, { key: "FCM_JSON_FILE", value: "/old.json" }];
   let reads = 0;
   let allowed = true;
@@ -33,7 +33,10 @@ function fixture() {
     appRegistry: { getApp: async (id: string) => id === app.id ? app : undefined },
     caproverStore: { getAppByLocalAppId: () => ({ caproverName: "tower" }) },
     createCaproverTargetClientsFromEnv: () => [{ name: "secondary", serverUrl: payload.expectedServerUrl, client: {
-      getApp: async () => { reads++; return { appName: "tower", envVars: env, customDomain: [{ publicDomain: remoteDomain }] }; },
+      getAllApps: async () => {
+        reads++;
+        return { rootDomain, apps: [{ appName, notExposeAsWebApp, envVars: env, customDomain: [{ publicDomain: remoteDomain }] }] };
+      },
       patchAppConfig: async (name: string, patch: { envVars: unknown }) => {
         if (upstreamError) throw new Error(`${existingSecret} ${newSecret}`);
         writes.push({ name, patch }); env = patch.envVars;
@@ -69,6 +72,34 @@ describe("registered app protected environment merge", () => {
     expect(text).not.toContain(existingSecret);
     expect(text).not.toContain(newSecret);
     expect(text).not.toContain("envVars");
+  });
+
+  test("accepts the exact default host from the selected server in one read", async () => {
+    const f = fixture();
+    const response = (await f.call({ ...payload, expectedDomain: "tower.apps.example.org" }, true))!;
+    expect(response.status).toBe(200);
+    expect(f.reads).toBe(1);
+    expect(f.writes).toHaveLength(1);
+    expect(await response.text()).not.toContain(newSecret);
+  });
+
+  test("rejects lookalikes, invalid hosts and unverified defaults without writing", async () => {
+    for (const [expectedDomain, status] of [
+      ["tower.apps.example.org.evil.com", 409], ["other.apps.example.org", 409],
+      ["tower.captain.example.com", 409], ["tower..example.org", 400],
+      ["https://tower.apps.example.org", 400], ["*.apps.example.org", 400],
+    ] as const) {
+      const f = fixture();
+      expect((await f.call({ ...payload, expectedDomain }))!.status).toBe(status);
+      expect(f.writes).toEqual([]);
+    }
+    for (const f of [fixture(null), fixture(["apps.example.org"]), fixture("apps.example.org", "tower", true)]) {
+      expect((await f.call({ ...payload, expectedDomain: "tower.apps.example.org" }))!.status).toBe(409);
+      expect(f.writes).toEqual([]);
+    }
+    const missing = fixture("apps.example.org", "other");
+    expect((await missing.call())!.status).toBe(404);
+    expect(missing.writes).toEqual([]);
   });
 
   test("serializes simultaneous merges so both additions survive", async () => {

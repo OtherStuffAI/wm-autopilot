@@ -50,9 +50,12 @@ export async function mergeAppCaproverEnvironment(request: Request, appId: strin
     }
     const target = targets[0]!;
     return await serialize(`${target.serverUrl}/${input.caproverName}`, async () => {
-      const remote = await target.client.getApp(input.caproverName);
-      if (!remote || remote.appName !== input.caproverName) return json({ error: "Target app not found" }, 404);
-      if (!remote.customDomain?.some((domain) => domain.publicDomain === input.expectedDomain)) {
+      const { apps, rootDomain } = await target.client.getAllApps();
+      const remote = apps.find((app) => app.appName === input.caproverName);
+      if (!remote) return json({ error: "Target app not found" }, 404);
+      const matchesDefault = typeof rootDomain === "string" && !remote.notExposeAsWebApp
+        && input.expectedDomain === `${remote.appName}.${rootDomain}`;
+      if (!matchesDefault && !remote.customDomain?.some((domain) => domain.publicDomain === input.expectedDomain)) {
         return json({ error: "Target app domain does not match" }, 409);
       }
       // Missing, malformed or duplicate upstream state is not an empty environment.
