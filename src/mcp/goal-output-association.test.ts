@@ -19,13 +19,13 @@ test('inherited worker context exposes primary and automatically associates Doc/
     flightdeckThreadId: threadId, agentChatBotNpub: botNpub } } as unknown as SessionSnapshot;
   const worker = { id: 'worker', npub: 'owner', metadata: { ...inheritWorkerContext(parent, {}, () => true), AGENT: false, billingMode: 'subscription' } } as unknown as SessionSnapshot;
   const handler = createWingmanMcpApiHandler({ getSession: () => worker,
-    resolveFlightDeckDirectContext: () => ({ subscriptionId: 'sub', backendBaseUrl: 'http://tower.test', appNpub: 'app', botIdentity: { botSecret, botNpub, botPubkeyHex, towerTransport: { prepare: async (url: string) => url, fetch: (url: string, init: RequestInit) => globalThis.fetch(url, init) } } }),
+    resolveFlightDeckDirectContext: () => ({ subscriptionId: 'sub', backendBaseUrl: 'http://tower.test', appNpub: botNpub, botIdentity: { botSecret, botNpub, botPubkeyHex, towerTransport: { prepare: async (url: string) => url, fetch: (url: string, init: RequestInit) => globalThis.fetch(url, init) } } }),
   } as unknown as WingmanMcpApiDependencies);
   const originalFetch = globalThis.fetch; const writes: Array<Record<string, unknown>> = []; const paths: string[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init); const path = new URL(request.url).pathname; paths.push(path);
-    if (path.endsWith(`/threads/${threadId}`)) return Response.json({ thread: { id: threadId, workspace_id: workspaceId, channel_id: channelId, metadata: { ambulando_goal: sourceReference } } });
-    if (path.endsWith(`/files/${goalId}`)) return Response.json({ error: 'denied' }, { status: 403 });
+    if (path.endsWith(`/threads/${threadId}`)) return Response.json({ identity: { workspace_id: workspaceId, app_npub: botNpub, workspace_owner_npub: botNpub }, thread: { id: threadId, workspace_id: workspaceId, channel_id: channelId, metadata: { ambulando_goal: sourceReference } } });
+    if (path.endsWith(`/db/native-v1/${workspaceId}/read`)) return Response.json({ error: 'denied' }, { status: 403 });
     if (path.endsWith('/storage/prepare')) return Response.json({ object_id: 'object' });
     if (request.method === 'PUT') return Response.json({ ok: true });
     if (path.endsWith('/complete')) return Response.json({ object_id: 'object' });

@@ -1,8 +1,10 @@
+import { GOAL_MIME as MIME, GoalReadFailure, resolveGoalSource } from "./goal-authority";
+export { GoalReadFailure } from "./goal-authority";
 import { createHash } from 'node:crypto';
 import { buildFlightDeckPgUrl, fetchPgRequest, signFlightDeckPgBotRequest, type FlightDeckPgBotIdentity } from './tower-client';
 
 export const GOAL_METADATA_KEY = 'ambulando_goal';
-const MIME = 'application/vnd.ambulando.goal+json';
+
 const MAX_BYTES = 256 * 1024;
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -23,7 +25,7 @@ export interface GoalDispatchContext {
   omitted_reason?: string;
 }
 export interface GoalContextReader {
-  json(path: string): Promise<Record<string, unknown>>;
+  json(path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>>;
   bytes(path: string): Promise<Uint8Array>;
 }
 
@@ -35,18 +37,19 @@ export function goalReference(value: unknown): GoalReference | null {
     ? { version: 1, goal_file_id: ref.goal_file_id.toLowerCase() } : null;
 }
 
-export class GoalReadFailure extends Error { constructor(readonly status: number) { super(`Goal source unavailable (${status})`); } }
 class GoalBudgetExceeded extends Error {}
 export function goalContextReader(route: GoalContextRoute): GoalContextReader {
-  async function request(path: string) {
+  async function request(path: string, body?: Record<string, unknown>) {
+    const method = body ? "POST" : "GET";
     const url = buildFlightDeckPgUrl(route.backendBaseUrl, path);
-    const authorization = await signFlightDeckPgBotRequest({ ...route, url, method: 'GET' });
-    const response = await fetchPgRequest(route, url, { method: 'GET', headers: { Authorization: authorization, 'x-flightdeck-pg-app-npub': route.appNpub }, signal: route.signal ?? AbortSignal.timeout(5_000) });
-    if (!response.ok) { await response.body?.cancel(); throw new GoalReadFailure(response.status); }
-    return response;
+    const authorization = await signFlightDeckPgBotRequest({ ...route, url, method, body });
+    return fetchPgRequest(route, url, { method, redirect: "error",
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      headers: { ...(body ? { "content-type": "application/json" } : {}), Authorization: authorization, 'x-flightdeck-pg-app-npub': route.appNpub }, signal: route.signal ?? AbortSignal.timeout(5_000) });
   }
-  async function bytes(path: string) {
-    const response = await request(path);
+  async function bytes(path: string, body?: Record<string, unknown>) {
+    const response = await request(path, body);
+    if (!response.ok && ![404, 409].includes(response.status)) { await response.body?.cancel(); throw new GoalReadFailure(response.status); }
     const reader = response.body?.getReader();
     if (!reader) throw new Error('Goal source has no body');
     const chunks: Uint8Array[] = []; let size = 0;
@@ -57,9 +60,14 @@ export function goalContextReader(route: GoalContextRoute): GoalContextReader {
         chunks.push(next.value);
       }
     } finally { await reader.cancel(); }
-    return new Uint8Array(Buffer.concat(chunks));
+    const data = Buffer.concat(chunks);
+    if (!response.ok) {
+      const code = object(JSON.parse(data.toString("utf8"))).code;
+      throw new GoalReadFailure(response.status, typeof code === "string" ? code : undefined);
+    }
+    return new Uint8Array(data);
   }
-  return { bytes, json: async path => object(JSON.parse(Buffer.from(await bytes(path)).toString('utf8'))) };
+  return { bytes, json: async (path, body) => object(JSON.parse(Buffer.from(await bytes(path, body)).toString('utf8'))) };
 }
 
 /** Resolves under the agent's normal ACL. Source metadata is descriptive and never grants access or changes routing. */
@@ -76,12 +84,14 @@ export async function resolveGoalDispatchContext(route: GoalContextRoute, messag
       work().then(resolve, reject).finally(() => deadline.removeEventListener('abort', abort));
     });
   }
-  const reader: GoalContextReader = { json: path => bounded(() => source.json(path)), bytes: path => bounded(() => source.bytes(path)) };
+  const reader: GoalContextReader = { json: (path, body) => bounded(() => source.json(path, body)), bytes: path => bounded(() => source.bytes(path)) };
   const base = `/api/v4/flightdeck-pg/workspaces/${route.workspaceId}`;
   const context: GoalDispatchContext = { version: 1, workspace_id: route.workspaceId, channel_id: route.channelId, thread_id: route.threadId, primary: null, goals: [] };
-  let thread: Record<string, unknown>;
+  let identity: Record<string, unknown>;
   try {
-    thread = object((await reader.json(`${base}/threads/${route.threadId}`)).thread);
+    const response = await reader.json(`${base}/threads/${route.threadId}`);
+    identity = object(response.identity);
+    const thread = object(response.thread);
     if (thread.id !== route.threadId || thread.workspace_id !== route.workspaceId || thread.channel_id !== route.channelId || !active(thread)) throw new Error('Thread identity or state mismatch');
     const raw = object(thread.metadata)[GOAL_METADATA_KEY];
     context.primary = goalReference(raw);
@@ -106,16 +116,27 @@ export async function resolveGoalDispatchContext(route: GoalContextRoute, messag
     if (deadline.aborted || requests >= 48) { context.omitted_goal_count = (context.omitted_goal_count ?? 0) + ids.size - context.goals.length; context.omitted_reason = 'Resolution budget exhausted'; break; }
     const result: Record<string, unknown> = { goal_file_id: id, relation: id === context.primary?.goal_file_id ? 'primary' : 'explicit_mention', status: 'unavailable' };
     try {
-      const file = object((await reader.json(`${base}/files/${id}`)).file);
-      if (file.id !== id || file.workspace_id !== route.workspaceId || !active(file)) throw new Error('Goal identity or state mismatch');
-      if (String(file.content_type).split(';')[0]?.trim().toLowerCase() !== MIME || object(object(file.metadata).goal).schema_version !== 1) throw new Error('Reference is not a supported goal');
-      const storage = object(object(file.object).storage_object);
-      const digest = String(storage.sha256_hex ?? '').toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(digest) || !uuid(file.current_version_id) || Number(storage.size_bytes) > MAX_BYTES) throw new Error('Goal version identity unavailable');
-      const bytes = await reader.bytes(`${base}/files/${id}/versions/${file.current_version_id}/object`);
-      if (bytes.length > MAX_BYTES || createHash('sha256').update(bytes).digest('hex') !== digest) throw new Error('Goal digest mismatch');
-      const goal = object(JSON.parse(Buffer.from(bytes).toString('utf8')));
-      if (goal.schema !== 'ambulando.goal' || goal.schema_version !== 1 || typeof goal.name !== 'string' || !goal.name.trim() || goal.name.length > 120 || typeof goal.description !== 'string' || !goal.description.trim() || goal.description.length > 2000 || !['active', 'completed', 'archived'].includes(String(goal.status))) throw new Error('Goal content is malformed');
+      const resolved = await resolveGoalSource(reader, identity, route.workspaceId, route.appNpub, id, async () => {
+        const file = object((await reader.json(`${base}/files/${id}`)).file);
+        if (file.id !== id || file.workspace_id !== route.workspaceId || !active(file)) throw new Error('Goal identity or state mismatch');
+        if (String(file.content_type).split(';')[0]?.trim().toLowerCase() !== MIME || object(object(file.metadata).goal).schema_version !== 1) throw new Error('Reference is not a supported goal');
+        return file;
+      });
+      let goal: Record<string, unknown>, provenance: Record<string, unknown>;
+      if (resolved.file) {
+        const file = resolved.file;
+        const storage = object(object(file.object).storage_object);
+        const digest = String(storage.sha256_hex ?? '').toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(digest) || !uuid(file.current_version_id) || Number(storage.size_bytes) > MAX_BYTES) throw new Error('Goal version identity unavailable');
+        const bytes = await reader.bytes(`${base}/files/${id}/versions/${file.current_version_id}/object`);
+        if (bytes.length > MAX_BYTES || createHash('sha256').update(bytes).digest('hex') !== digest) throw new Error('Goal digest mismatch');
+        goal = object(JSON.parse(Buffer.from(bytes).toString('utf8')));
+        provenance = { file_version_id: file.current_version_id, sha256_hex: digest };
+      } else {
+        goal = resolved.goal;
+        provenance = resolved.provenance;
+      }
+      if (goal.schema !== 'ambulando.goal' || goal.schema_version !== 1 || typeof goal.name !== 'string' || !goal.name.trim() || goal.name.length > 120 || typeof goal.description !== 'string' || !goal.description.trim() || goal.description.length > 2000 || typeof goal.status !== "string" || !['active', 'completed', 'archived'].includes(goal.status)) throw new Error('Goal content is malformed');
       const date = (value: unknown): string | null => {
         if (value == null) return null;
         if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)
@@ -165,12 +186,12 @@ export async function resolveGoalDispatchContext(route: GoalContextRoute, messag
         const ref: Record<string, unknown> = { type: pin.type, record_id: pin.record_id, status: 'unavailable' };
         try {
           const record = object((await reader.json(`${base}/${pin.type === 'doc' ? 'docs' : 'files'}/${pin.record_id}`))[String(pin.type)]);
-          if (record.id !== pin.record_id || record.workspace_id !== route.workspaceId || !active(record)) throw new Error('Pinned target unavailable');
+          if (record.id !== pin.record_id || record.workspace_id !== route.workspaceId || !uuid(record.channel_id) || (pin.channel_id != null && pin.channel_id !== record.channel_id) || !active(record)) throw new Error('Pinned target unavailable');
           Object.assign(ref, { status: 'accessible', channel_id: record.channel_id, title: String(record.title ?? record.display_name ?? '').slice(0, 240), row_version: record.row_version, ...(record.current_version_id ? { file_version_id: record.current_version_id } : {}) });
         } catch (error) { if (error instanceof GoalBudgetExceeded) context.omitted_reason = 'Resolution budget exhausted'; /* Keep only the original reference. */ }
         references.push(ref);
       }
-      Object.assign(result, { status: 'accessible', file_version_id: file.current_version_id, sha256_hex: digest, name: goal.name, description: goal.description, goal_status: goal.status, progress: { reached: progress.filter(cp => cp.reached).length, total: progress.length, next: goal.status === 'active' ? progress.find(cp => !cp.reached) ?? null : null }, pinned_refs: references, omitted_pin_count: Math.max(0, pins.length - selectedPins.length) });
+      Object.assign(result, { status: 'accessible', ...provenance, start_date: start, target_date: target, name: goal.name, description: goal.description, goal_status: goal.status, progress: { reached: progress.filter(cp => cp.reached).length, total: progress.length, next: goal.status === 'active' ? progress.find(cp => !cp.reached) ?? null : null }, pinned_refs: references, omitted_pin_count: Math.max(0, pins.length - selectedPins.length) });
     } catch (error) {
       // A read ACL refusal retains the association, with no content. A readable non-goal, invalid goal,
       // deleted/missing target or unknown failure must never become an inherited output association.
