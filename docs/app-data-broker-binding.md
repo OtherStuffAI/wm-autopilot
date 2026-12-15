@@ -79,3 +79,27 @@ live approvals or change NStack data.
 bun test ./src/signing ./src/server/signing-policy-routes.test.ts ./src/session-dispatch/worker-context.test.ts ./src/session-dispatch/session-dispatch-service.test.ts ./src/sessions/session-metadata.test.ts
 bun run typecheck
 ```
+
+## Read staged manifest metadata
+
+Use the `app_data` MCP tool with `{"action":"staged_manifests","limit":50}`.
+Supply `app_npub` when more than one binding is approved. The optional integer
+limit sets page size from 1 to 100. The tool owns the GET path, query and
+continuation. Omit method, path, manifest_version and body. The generic
+request action cannot call this route.
+
+Each page requires a current approved binding and NStack authorization for
+the acting member in a typed workspace with workspace.manage and an enabled,
+registered app. A namespace prefix alone cannot authorize this inventory.
+Operators must activate compatible NStack, Autopilot broker and MCP versions.
+A denial or unavailable route gives no information about staged versions.
+
+A successful result contains approved_head, all_head (zero for absent heads),
+the complete ascending staged array of manifest_version and checksum pairs,
+snapshot and a null next_after_version. NStack verifies stored manifest digests.
+The client checks shape, continuity, heads and snapshot across pages. It
+discards pages and restarts at most twice on HTTP 409 manifest_snapshot_changed.
+Identity mismatch, inconsistent pages or exceeding 100 pages per attempt,
+the 30-second fetch deadline or 1 MiB result budget fail the whole read.
+The inventory reserves nothing. A separate authorized writer must still use
+the server's expected-version check and handle conflicts.

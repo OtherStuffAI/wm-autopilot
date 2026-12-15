@@ -1,3 +1,4 @@
+import { inventoryQueryAllowed } from "../app-data/manifest-inventory";
 import { appConsumerNip98Refusal, appConsumerEventRefusal } from "./app-consumer-policy";
 import { invalidAppDataSigningUrl, appDataAuthoritySigningTarget, appDataSigningTarget, type AppDataBinding } from "./app-data-binding";
 import { sessionIdentityBinding } from "./session-identity-binding";
@@ -951,6 +952,7 @@ export class CapabilityBroker {
       bodyHash?: string;
       requireBodyHashCheck: boolean;
       extraTagsInvalid?: boolean;
+      inventoryExtras?: boolean;
     },
   ): { parsed: URL; method: string; bodyHash?: string; allowAnyTarget: boolean; exactPath?: Nip98ExactPathConstraint } | Response {
     const targetUrl = input.targetUrl.trim();
@@ -978,6 +980,13 @@ export class CapabilityBroker {
     const serviceRefusal = appConsumerNip98Refusal(this.deps.getSession(capability.sessionId)?.metadata as Record<string, unknown> | undefined, parsed, method);
     if (serviceRefusal) return this.deniedNip98(capability, serviceRefusal, { parsed, method });
     const appDataBindings = capability.policy.appDataBindings ?? [];
+    if (/^\/api\/v5\/workspaces\/[^/]+\/apps\/[^/]+\/manifests(?:\/|$)/i.test(parsed.pathname)) {
+      const bound = appDataBindings.some(binding => input.targetUrl ===
+        `${binding.origin}/api/v5/workspaces/${binding.workspaceId}/apps/${binding.appNpub}/manifests${parsed.search}`);
+      if (!bound || input.inventoryExtras || input.bodyHash !== undefined || input.method !== "GET" || !inventoryQueryAllowed(parsed, method)) {
+        return this.deniedNip98(capability, "Invalid bound manifest inventory request", { parsed, method });
+      }
+    }
     for (const binding of appDataBindings) {
       if (binding.origin !== parsed.origin || !(appDataSigningTarget(binding).pathPrefixes.some(prefix => pathMatchesPrefix(parsed.pathname, prefix))
         || appDataAuthoritySigningTarget(binding).exactPaths?.some(target => target.path === parsed.pathname))) continue;
@@ -1044,16 +1053,16 @@ export class CapabilityBroker {
     const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
     const authorized = await this.authorize(request, "nip98.sign", sessionId);
     if (authorized instanceof Response) return authorized;
-    const targetUrl = typeof body.url === "string" ? body.url.trim() : "";
     const method = typeof body.method === "string" ? normalizeMethod(body.method) : "";
     const bodyHash = typeof body.bodyHash === "string" ? normalizeHex(body.bodyHash) : undefined;
     const extraTags = parseNip98ExtraTags(body.tags);
     const evaluated = this.evaluateNip98Policy(authorized.capability, {
-      targetUrl,
-      method,
+      targetUrl: typeof body.url === "string" ? body.url : "",
+      method: typeof body.method === "string" ? body.method : "",
       bodyHash,
       requireBodyHashCheck: true,
       extraTagsInvalid: !extraTags,
+      inventoryExtras: body.body !== undefined || body.bodyHash !== undefined || Boolean(extraTags?.length),
     });
     if (evaluated instanceof Response) return evaluated;
     if (!extraTags) {

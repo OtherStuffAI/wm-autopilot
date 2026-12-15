@@ -1298,6 +1298,51 @@ describe("App Data binding discovery", () => {
   });
   afterEach(() => { sessions.get("session-a")!.metadata = undefined; });
 
+  test("restricts staged inventory for ordinary and fresh service bindings", async () => {
+    const { appConsumerPolicy, APP_CONSUMER_ROLE } = await import("./app-consumer-policy");
+    const runtime = {
+      ...binding, channelId: crypto.randomUUID(), profile: "fresh_app" as const, connectionId: crypto.randomUUID(),
+      serviceNpub: appNpub, signerNpub: appNpub, manifestVersion: "1", manifestSha256: "a".repeat(64),
+    };
+    const base = `${binding.origin}/api/v5/workspaces/${workspaceId}/apps/${appNpub}/manifests`;
+    const valid = base + "?status=staged";
+    const cursor = "&after_version=2147483647&snapshot=" + "a".repeat(64);
+    for (const fresh of [false, true]) {
+      approved = true;
+      sessions.get("session-a")!.metadata = {
+        flightdeckWorkspaceId: workspaceId,
+        ...(fresh ? { role: APP_CONSUMER_ROLE, ambulandoFreshBinding: runtime } : {}),
+      } as never;
+      const scoped = appConsumerPolicy(runtime, 300);
+      const token = issue("session-a", ownerA, scoped).token;
+      const sign = (url: string, extra = {}, bearer = token) => call("/api/mcp/capabilities/nip98", bearer,
+        { sessionId: "session-a", method: "GET", url, ...extra });
+      for (const url of [valid, valid + "&limit=100" + cursor]) expect((await sign(url)).status).toBe(200);
+      for (const url of [base, valid + "&limit=01", valid + "&limit=101", valid + "&status=staged",
+        valid + "&limit=1&limit=1", valid + "&after_version=1", valid + "&snapshot=" + "a".repeat(64),
+        valid + cursor.replace("2147483647", "2147483648"), valid + cursor.replace("2147483647", "01"),
+        valid + cursor.toUpperCase(), valid + "&other=x", valid + "#", valid + "&", valid + " ",
+        valid.replace("status", "%73tatus"), valid.replace("staged", "approved"),
+        valid.replace("/manifests", "/x/../manifests"), valid.replace("/manifests", "/manifests/"),
+        valid.replace(workspaceId, crypto.randomUUID()), valid.replace(appNpub, nip19.npubEncode("34".repeat(32)))]) {
+        expect([400, 403]).toContain((await sign(url)).status);
+      }
+      for (const extra of [{ method: "POST", bodyHash: "a".repeat(64) }, { bodyHash: "a".repeat(64) }, { body: {} }]) {
+        expect((await sign(valid, extra)).status).toBe(403);
+      }
+      approved = false;
+      expect((await sign(valid)).status).toBe(403);
+      approved = true;
+      const session = sessions.get("session-a")!;
+      const metadata = session.metadata;
+      session.metadata = { ...metadata, flightdeckWorkspaceId: crypto.randomUUID() } as never;
+      expect((await sign(valid)).status).toBe(403);
+      session.metadata = metadata;
+      const unbound = issue("session-a", ownerA, { ...scoped, appDataBindings: [] }).token;
+      expect((await sign(valid, {}, unbound)).status).toBe(403);
+    }
+  });
+
   test("lists only bindings for the live workspace that are still approved", async () => {
     const foreign = { ...binding, workspaceId: crypto.randomUUID() };
     const token = issue("session-a", ownerA, { appDataBindings: [binding, foreign] }).token;

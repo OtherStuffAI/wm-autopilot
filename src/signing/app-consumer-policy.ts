@@ -1,3 +1,4 @@
+import { inventoryQueryAllowed } from "../app-data/manifest-inventory";
 import {
   appDataSigningTarget,
   appDataAuthoritySigningTarget,
@@ -61,6 +62,7 @@ export function appConsumerNip98Refusal(
   if (!url.pathname.startsWith(base + "/"))
     return "App consumer namespace changed";
   const suffix = url.pathname.slice(base.length);
+  if (suffix === "/manifests" && inventoryQueryAllowed(url, method)) return null;
   if (
     !/^(?:\/capabilities|\/sync|\/batch|\/resources\/(?:graph|transaction|[a-f0-9-]{36}\/grants)|\/tables\/[a-z][a-z0-9_]{0,62}\/(?:query|rows\/[a-zA-Z0-9_-]{1,128}(?:\/objects(?:\/[a-f0-9-]{36})?|\/history|\/edit-sessions(?:\/acquire|\/[a-f0-9-]{36}\/(?:renew|release))?)?))$/.test(
       suffix,
