@@ -197,7 +197,7 @@ export class SessionDispatchService {
     if (this.checking) return;
     this.checking = true;
     try {
-      for (const record of this.store.list()) {
+      for (const record of this.store.list({ state: "running" })) {
         if (record.state === "running") await this.captureIfTerminal(record);
       }
     } finally {

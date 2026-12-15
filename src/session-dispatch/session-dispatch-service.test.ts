@@ -1,7 +1,7 @@
 import { rebindNativeDirectChatRecovery } from "../agent-chat/direct-chat-native-recovery";
 import { DirectChatTurnStore } from "../agent-chat/direct-chat-turn-store";
 import { ChatInterceptStateStore } from "../agent-chat/chat-intercept-state-store";
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,6 +49,13 @@ function fixture(options: { supervisorRuntime?: "running" | "stable"; validateCo
 }
 
 describe("SessionDispatchService callback inbox", () => {
+  test("polls only running dispatches so SQLite never sorts the full history", async () => {
+    const f = fixture();
+    const list = spyOn(f.store, "list");
+    await f.service.checkRunning();
+    expect(list.mock.calls).toEqual([[{ state: "running" }]]);
+  });
+
   test("validates inherited context before worker creation and preserves exact callback", async () => {
     const f = fixture({ validateContext: (parent) => parent.metadata.flightdeckSubscriptionId === "trusted" });
     Object.assign(f.sessions.get("supervisor").metadata, {
